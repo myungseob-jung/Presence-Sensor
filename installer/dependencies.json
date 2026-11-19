@@ -1,0 +1,22 @@
+{
+  "python": {
+    "file": "python-3.13.14-embed-amd64.zip",
+    "url": "https://www.python.org/ftp/python/3.13.14/python-3.13.14-embed-amd64.zip",
+    "sha256": "90b4e5b9898b72d744650524bff92377c367f44bd5fbd09e3148656c080ad907"
+  },
+  "tzdata": {
+    "file": "tzdata-2025.2-py2.py3-none-any.whl",
+    "url": "https://files.pythonhosted.org/packages/5c/23/c7abc0ca0a1526a0774eca151daeb8de62ec457e77262b66b359c3c7679e/tzdata-2025.2-py2.py3-none-any.whl",
+    "sha256": "1a403fada01ff9221ca8044d701868fa132215d84beb92242d9acd2147f667a8"
+  },
+  "smartthings": {
+    "file": "smartthings-windows-x64.zip",
+    "url": "https://github.com/SmartThingsCommunity/smartthings-cli/releases/download/%40smartthings/cli%402.1.2/smartthings-windows-x64.zip",
+    "sha256": "c6d04ddc4cc02c1613adfc0b57356180d7a60145020eae16c19700dd38d06154"
+  },
+  "smartthingsLicense": {
+    "file": "SmartThings-CLI-LICENSE.txt",
+    "url": "https://raw.githubusercontent.com/SmartThingsCommunity/smartthings-cli/b293d15/LICENSE",
+    "sha256": "35360aebce8ea86f13086cf2a9470cc3a15ba0fee5b8959d8bcc1a7e09e76653"
+  }
+}

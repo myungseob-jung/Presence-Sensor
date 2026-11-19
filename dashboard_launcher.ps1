@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Browser', 'Server', 'Background', 'Verify')]
+    [ValidateSet('Browser', 'Server', 'Background', 'Startup', 'Verify')]
     [string]$Mode = 'Browser',
     [ValidateRange(1, 65535)]
     [int]$Port = 8765,
@@ -24,6 +24,8 @@ function Find-DashboardPython {
         $candidates += @{ Name = $env:SMARTTHINGS_PYTHON; Options = @() }
     }
     $candidates += @(
+        @{ Name = (Join-Path $PSScriptRoot '.venv\Scripts\python.exe'); Options = @() },
+        @{ Name = (Join-Path $PSScriptRoot 'runtime\python.exe'); Options = @() },
         @{ Name = 'py.exe'; Options = @('-3') },
         @{ Name = 'python.exe'; Options = @() },
         @{ Name = 'python3.exe'; Options = @() }
@@ -44,12 +46,13 @@ function Find-DashboardPython {
             continue
         }
     }
-    throw 'Python 3.9+ with Asia/Seoul time zone data was not found. Check Python and tzdata.'
+    throw 'Python 3.9+ with Asia/Seoul time zone data was not found. Check the bundled runtime, project virtual environment, or system Python.'
 }
 
 function Stop-PreviousDashboard($health) {
     # Confirm both the port owner and this installation's exact script path.
-    if ($health.ok -ne $true -or $health.appVersion -notmatch '^1\.\d+\.\d+-FIX1-ReportExtra(?:-|$)') {
+    $dashboardVersion = '^(?:\d+\.\d+\.\d+|1\.\d+\.\d+-FIX1-ReportExtra(?:-.*)?)$'
+    if ($health.ok -ne $true -or $health.appVersion -notmatch $dashboardVersion) {
         throw "Port $Port belongs to another service."
     }
     $localListener = "^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0):$Port\s+0\.0\.0\.0:0\s+\S+\s+(\d+)\s*$"
@@ -76,7 +79,8 @@ function Stop-PreviousDashboard($health) {
 
 function Wait-Dashboard {
     param([System.Diagnostics.Process]$Process)
-    for ($attempt = 0; $attempt -lt 15; $attempt++) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    do {
         $health = Get-DashboardHealth
         if ($health -and $health.ok -eq $true -and $health.appVersion -eq $expected -and
             $health.sourceHash -eq $expectedHash -and [bool]$health.demo -eq [bool]$Demo) {
@@ -86,7 +90,7 @@ function Wait-Dashboard {
             break
         }
         Start-Sleep -Milliseconds 300
-    }
+    } while ([DateTime]::UtcNow -lt $deadline)
     throw "Dashboard $expected did not answer at $url."
 }
 
@@ -135,15 +139,40 @@ try {
             exit $LASTEXITCODE
         }
         $argsList = $python.Options + @('-B', ('"' + $app + '"')) + $serverOptions
-        $process = Start-Process -FilePath $python.Path -ArgumentList $argsList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
-        Wait-Dashboard -Process $process
+        $pythonExe = $python.Path
+        if ($Mode -eq 'Startup') {
+            $name = [IO.Path]::GetFileNameWithoutExtension($pythonExe)
+            $windowlessPython = Join-Path (Split-Path -Parent $pythonExe) ($name + 'w.exe')
+            if (Test-Path -LiteralPath $windowlessPython -PathType Leaf) {
+                $pythonExe = $windowlessPython
+            }
+        }
+        $process = Start-Process -FilePath $pythonExe -ArgumentList $argsList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
+        try {
+            Wait-Dashboard -Process $process
+        } catch {
+            if ($Mode -eq 'Startup' -and -not $process.HasExited) {
+                # A virtual environment launcher can own a separate Python process.
+                taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Null
+            }
+            throw
+        }
     }
     Write-Host "Dashboard ready at $url ($expected)"
-    if ($Mode -eq 'Browser') {
+    if ($Mode -in @('Browser', 'Startup')) {
         Start-Process -FilePath $url
+    }
+    if ($Mode -eq 'Startup' -and $process) {
+        # Keep the scheduled task active while its server is running.
+        $process.WaitForExit()
+        exit $process.ExitCode
     }
     exit 0
 } catch {
-    Write-Host "ERROR: $($_.Exception.Message)"
+    $message = $_.Exception.Message
+    if ($Mode -eq 'Startup') {
+        Add-Content -LiteralPath (Join-Path $PSScriptRoot 'dashboard_server.log') -Value "[$(Get-Date -Format o)] Startup failed. $message" -ErrorAction SilentlyContinue
+    }
+    Write-Host "ERROR: $message"
     exit 1
 }

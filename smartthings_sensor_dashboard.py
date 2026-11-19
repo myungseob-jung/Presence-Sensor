@@ -30,7 +30,7 @@ from urllib.parse import parse_qs, urlparse, quote
 from zoneinfo import ZoneInfo
 
 APP_TITLE = "SmartThings 센싱 리포트 대시보드"
-APP_VERSION = "1.6.6-FIX1-ReportExtra-PORTFIX2-MenuLeft-HoverAll-CameraCrossCheck-DateTimeUI-FIX5-CameraTolerance-ChartZoom"
+APP_VERSION = "0.1.0"
 DEFAULT_LIMIT = 1000
 KST = ZoneInfo("Asia/Seoul")
 MAX_DEVICE_HISTORY = 5000
@@ -44,6 +44,14 @@ CAMERA_MAP_FILE = BASE_DIR / "camera_room_map.json"
 DEFAULT_CAMERA_TOLERANCE_SECONDS = 60
 MAX_CAMERA_TOLERANCE_SECONDS = 600
 CAMERA_TOLERANCE_FIELDS = ("entryBeforeSeconds", "entryAfterSeconds")
+CAMERA_CAPS = {"cameraevent", "imagecapture", "videocapture", "videocapture2", "videostream"}
+CAMERA_PRESENT_RULES = {
+    "entry_window": ("정탐", "카메라 입실 허용 시간 이내"),
+    "confirmed_occupancy": ("정탐", "허용 시간 이후, 카메라 재실 구간 확인"),
+    "after_exit": ("오탐", "카메라 퇴실 이후, 다음 입실 허용 시간 밖"),
+    "unconfirmed_exit": ("확인 필요", "허용 시간 이후, 카메라 퇴실 기록 없음"),
+    "outside_camera_window": ("오탐", "카메라 재실 구간 및 입실 허용 시간 밖"),
+}
 REPORT_EXTRA_MAX_IMAGES = 8
 REPORT_EXTRA_MAX_DATAURL_CHARS = 12_000_000
 ROOM_REPORT_CACHE_SIZE = 16
@@ -103,8 +111,6 @@ def find_cli() -> str | None:
         os.environ.get("SMARTTHINGS_CLI", ""),
         str(BASE_DIR / "smartthings.exe"),
         str(BASE_DIR / "smartthings"),
-        r"C:\SmartThings\smartthings.exe",
-        r"C:\SmartThings\smartthings",
         shutil.which("smartthings.exe") or "",
         shutil.which("smartthings") or "",
     ]
@@ -199,10 +205,9 @@ def evt_time(e: dict[str, Any]) -> datetime | None:
     return None
 
 
-def event_key(e: dict[str, Any]) -> str | None:
+def event_key(e: dict[str, Any], *, is_camera: bool = False) -> str | None:
     cap = str(e.get("capability") or e.get("capabilityId") or "")
     attr = str(e.get("attribute") or e.get("attributeName") or "")
-    val = str(e.get("value") or "").strip().lower().replace('"', "")
 
     if cap == "illuminanceMeasurement" and (not attr or attr == "illuminance"):
         return "illuminance"
@@ -210,15 +215,24 @@ def event_key(e: dict[str, Any]) -> str | None:
         return "temperature"
     if cap == "relativeHumidityMeasurement" and (not attr or attr == "humidity"):
         return "humidity"
+
+    val = str(e.get("value") or "").strip().strip('"').lower()
+    if cap.strip().lower() == "cameraevent" and attr.strip().lower() == "event":
+        if val == "person":
+            return "presence_present"
+        if val == "persondisappear":
+            return "presence_not_present"
+
+    if is_camera:
+        return None
+
     if cap == "presenceSensor" and (not attr or attr == "presence"):
         if val == "present":
             return "presence_present"
         if val in ("not present", "not_present", "notpresent"):
             return "presence_not_present"
 
-    # Camera / Motion Sensor:
-    # active   = Present
-    # inactive = Not Present
+    # Standalone motion sensors report their occupancy through motion events.
     if cap == "motionSensor" and (not attr or attr == "motion"):
         if val == "active":
             return "presence_present"
@@ -261,6 +275,14 @@ class IdleAnalysisOptions:
     daily_start: str = "19:00"
     daily_end: str = "07:00"
     day: str = ""
+
+
+@dataclass(frozen=True)
+class AutomaticEntryWindow:
+    entry: datetime
+    earliest: datetime
+    latest: datetime
+    scope_end: datetime
 
 
 class State:
@@ -417,8 +439,7 @@ class State:
 
         if not self.cli:
             raise DashboardError(
-                "SmartThings CLI를 찾지 못했습니다. smartthings.exe를 이 폴더 또는 "
-                r"C:\SmartThings 에 두세요."
+                "SmartThings CLI를 찾지 못했습니다. smartthings.exe를 대시보드 폴더에 두거나 PATH에 추가하세요."
             )
 
         if force_login:
@@ -1644,6 +1665,10 @@ class State:
             log_error("get_history_with_incremental_cache", e)
             raise DashboardError(f"Device History 조회 실패: {e}") from e
 
+        camera_ids = {
+            did(d) for d in devices
+            if self._is_camera_device(d, data.get(did(d), []))
+        }
         raw_rows = []
         if not comparison:
             device_meta = {
@@ -1654,15 +1679,16 @@ class State:
                 for d in devices
             }
 
-            selected_raw_source = []
-            for d in devices:
-                selected_raw_source.extend(data.get(did(d), []))
-
-            for e in selected_raw_source:
-                device_id = str(e.get("deviceId") or "")
-                meta = device_meta.get(device_id, {})
+            selected_raw_source = (
+                (device_id, event)
+                for device_id in device_meta
+                for event in data.get(device_id, [])
+            )
+            for device_id, e in selected_raw_source:
+                meta = device_meta[device_id]
                 dt = evt_time(e)
                 value = e.get("value")
+                key = event_key(e, is_camera=device_id in camera_ids)
 
                 if isinstance(value, (dict, list)):
                     value_text = json.dumps(value, ensure_ascii=False, sort_keys=True)
@@ -1682,7 +1708,8 @@ class State:
                     "attribute": str(e.get("attribute") or e.get("attributeName") or ""),
                     "value": value_text,
                     "unit": str(e.get("unit") or ""),
-                    "aggregate": bool(event_key(e)),
+                    "eventKey": key,
+                    "aggregate": bool(key),
                 })
 
             # CMD 출력처럼 최신 → 과거
@@ -1703,12 +1730,14 @@ class State:
         out = []
 
         for d in devices:
-            evs = data.get(did(d), [])
+            device_id = did(d)
+            evs = data.get(device_id, [])
             room = str(d.get("roomName") or "")
             c = defaultdict(int)
+            is_camera = device_id in camera_ids
 
             for e in evs:
-                k = event_key(e)
+                k = event_key(e, is_camera=is_camera)
                 if not k:
                     continue
 
@@ -2022,18 +2051,90 @@ class State:
 
     @staticmethod
     def _idle_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
-        keys = ("presentEvents", "truePresentEvents", "notPresentEvents", "episodes")
+        keys = (
+            "presentEvents", "truePresentEvents", "pendingPresentEvents", "notPresentEvents",
+            "missedPresentEvents", "entryChecks", "episodes",
+        )
         totals = {key: sum(row[key] for row in rows) for key in keys}
         false = totals["presentEvents"]
         true = totals["truePresentEvents"]
+        pending = totals["pendingPresentEvents"]
         denom = false + totals["notPresentEvents"]
+        if false:
+            verdict = "오탐"
+        elif totals["missedPresentEvents"]:
+            verdict = "미탐"
+        elif pending:
+            verdict = "확인 필요"
+        else:
+            verdict = "정탐" if true else "정상"
         return {
             **totals,
             "falsePresentEvents": false,
-            "sensorPresentEvents": false + true,
+            "sensorPresentEvents": false + true + pending,
             "falseRatePct": round(false / denom * 100, 2) if denom else 0.0,
-            "verdict": "오탐" if false else ("정탐" if true else "정상"),
+            "verdict": verdict,
         }
+
+    @staticmethod
+    def _idle_entry_checks(
+        windows: list[dict[str, Any]],
+        entries: list[datetime],
+        report_start: datetime,
+        report_end: datetime,
+        tolerances: dict[str, int],
+    ) -> dict[str, list[tuple[datetime, datetime, datetime]]]:
+        before = timedelta(seconds=tolerances["entryBeforeSeconds"])
+        after = timedelta(seconds=tolerances["entryAfterSeconds"])
+        checks = {}
+        assigned = set()
+        for window in windows:
+            selected = []
+            first = bisect_left(entries, window["start"])
+            # The automatic or manual idle interval can end at the entry itself.
+            last = bisect_right(entries, window["end"])
+            for entry in entries[first:last]:
+                start, end = entry - before, entry + after
+                if entry not in assigned and report_start <= start and end < report_end:
+                    selected.append((entry, start, end))
+                    assigned.add(entry)
+            checks[window["date"]] = selected
+        return checks
+
+    def _is_camera_device(self, device: dict[str, Any], events: list[dict[str, Any]]) -> bool:
+        return bool(
+            CAMERA_CAPS.intersection(cap.lower() for cap in self._extract_capabilities(device))
+            or any(
+                str(event.get("capability") or event.get("capabilityId") or "").lower() in CAMERA_CAPS
+                for event in events
+            )
+        )
+
+    def _camera_record_mode(
+        self, device: dict[str, Any], events: list[dict[str, Any]], config: dict[str, Any]
+    ) -> str:
+        mode = str(config.get("eventMode") or "auto").strip().lower()
+        return "person" if mode == "auto" and self._is_camera_device(device, events) else mode
+
+    def _idle_device_states(
+        self,
+        devices: list[dict[str, Any]],
+        report_args: tuple[str, str, str, str, int],
+    ) -> dict[str, str]:
+        # Use the same device status as the displayed report when available.
+        snapshot = self._get_room_report_cache(*report_args)
+        states = {
+            row["deviceId"]: row["healthState"]
+            for row in (snapshot.report["devices"] if snapshot else [])
+            if row.get("healthState")
+        }
+        missing = [device for device in devices if did(device) not in states]
+        if missing:
+            states.update({
+                device_id: row["state"]
+                for device_id, row in self.get_device_health_batch(missing).items()
+            })
+        return states
 
     def _summarize_idle_windows(
         self,
@@ -2041,6 +2142,12 @@ class State:
         data: dict[str, list[dict[str, Any]]],
         windows: list[dict[str, Any]],
         match_person=None,
+        *,
+        device_states: dict[str, str],
+        entry_checks: dict[str, list[tuple[datetime, datetime, datetime]]] | None = None,
+        automatic_entries: dict[str, AutomaticEntryWindow] | None = None,
+        limit: int = DEFAULT_LIMIT,
+        reference_camera_id: str = "",
     ) -> dict[str, Any]:
         """Count each window once and derive the cumulative view from the same device counts."""
         daily = [{
@@ -2052,32 +2159,68 @@ class State:
         device_results = []
         false_events = []
         true_events = []
+        pending_events = []
+        missed_events = []
+        online_ids = set()
+        entry_checks = entry_checks or {}
+        automatic_entries = automatic_entries or {}
+        has_entry_checks = any(entry_checks.values())
 
         for device in devices:
             device_id = did(device)
+            state = device_states.get(device_id, "UNKNOWN")
+            if state == "OFFLINE":
+                continue
+            history = data.get(device_id, [])
+            if device_id == reference_camera_id or self._is_camera_device(device, history):
+                continue
             info = {"deviceId": device_id, "device": label(device), "room": str(device.get("roomName") or "")}
             presence_events = []
-            for event in data.get(device_id, []):
+            for event in history:
                 kind = event_key(event)
-                if kind in ("presence_present", "presence_not_present"):
-                    dt = evt_time(event)
-                    if dt is not None:
-                        presence_events.append((dt, kind == "presence_present", event))
+                if kind not in ("presence_present", "presence_not_present"):
+                    continue
+                dt = evt_time(event)
+                if dt is not None:
+                    presence_events.append((dt, kind == "presence_present", event))
+            if not presence_events and not {"presenceSensor", "motionSensor"}.intersection(self._extract_capabilities(device)):
+                continue
+            if state == "ONLINE":
+                online_ids.add(device_id)
             presence_events.sort(key=lambda event: event[0])
             times = [event[0] for event in presence_events]
+            present_times = [dt for dt, present, _ in presence_events if present] if has_entry_checks else []
+            oldest_retained = None
+            if has_entry_checks and len(history) >= limit:
+                oldest_retained = min((dt for event in history if (dt := evt_time(event)) is not None), default=None)
 
             device_days = []
             for window, day in zip(windows, daily):
+                entry_window = automatic_entries.get(day["date"])
+                idle_end = window["end"]
                 start = bisect_right(times, window["start"])
-                end = bisect_left(times, window["end"])
-                false_count = true_count = not_present_count = episode_count = 0
+                end = bisect_left(times, idle_end)
+                if entry_window is not None and idle_end == entry_window.entry:
+                    # Presence can arrive after the camera's entry. Keep that
+                    # tolerance outside the measured idle time and false rate.
+                    if entry_window.latest < entry_window.scope_end:
+                        end = bisect_right(times, entry_window.latest)
+                    else:
+                        end = bisect_left(times, entry_window.scope_end)
+                false_count = true_count = pending_count = not_present_count = episode_count = 0
                 first_false = last_false = ""
                 episode_start = None
                 max_episode = 0.0
 
                 for dt, present, event in presence_events[start:end]:
+                    if not present and dt >= idle_end:
+                        continue
                     if present:
-                        matched, camera_time, delta = match_person(dt) if match_person else (False, None, None)
+                        if entry_window is not None and entry_window.earliest <= dt <= entry_window.latest:
+                            camera_reason, camera_time = "entry_window", entry_window.entry
+                        else:
+                            camera_reason, camera_time = match_person(dt) if match_person else ("", None)
+                        verdict, reason = CAMERA_PRESENT_RULES.get(camera_reason, ("오탐", ""))
                         time_text = dt.strftime("%Y-%m-%d %H:%M:%S")
                         value = event.get("value")
                         if isinstance(value, (dict, list)):
@@ -2093,10 +2236,16 @@ class State:
                             "attribute": str(event.get("attribute") or event.get("attributeName") or ""),
                             "value": "" if value is None else str(value),
                             "cameraTime": camera_time.strftime("%Y-%m-%d %H:%M:%S") if camera_time else "",
-                            "cameraDeltaSeconds": round(delta, 1) if delta is not None else None,
-                            "verdict": "정탐" if matched else "오탐",
+                            "cameraDeltaSeconds": round(abs((dt - camera_time).total_seconds()), 1) if camera_time else None,
+                            "cameraReason": camera_reason,
+                            "judgmentReason": reason,
+                            "verdict": verdict,
                         }
-                        if not matched:
+                        if verdict == "확인 필요":
+                            pending_count += 1
+                            pending_events.append(row)
+                            continue
+                        if verdict == "오탐":
                             false_count += 1
                             first_false = first_false or time_text
                             last_false = time_text
@@ -2111,16 +2260,45 @@ class State:
                         not_present_count += 1
 
                     if episode_start is not None:
-                        max_episode = max(max_episode, (dt - episode_start).total_seconds())
+                        max_episode = max(max_episode, (min(dt, idle_end) - episode_start).total_seconds())
                         episode_start = None
 
                 if episode_start is not None:
-                    max_episode = max(max_episode, (window["end"] - episode_start).total_seconds())
+                    max_episode = max(max_episode, (idle_end - episode_start).total_seconds())
+
+                missed_count = checked_count = 0
+                if has_entry_checks:
+                    for entry, start_at, end_at in entry_checks.get(day["date"], []):
+                        match_index = bisect_left(present_times, start_at)
+                        if match_index < len(present_times) and present_times[match_index] <= end_at:
+                            checked_count += 1
+                            continue
+                        # With a full device buffer, older records may have been cut off.
+                        if len(history) >= limit and (oldest_retained is None or start_at <= oldest_retained):
+                            continue
+                        checked_count += 1
+                        missed_count += 1
+                        entry_text = entry.strftime("%Y-%m-%d %H:%M:%S")
+                        missed_events.append({
+                            **info,
+                            "time": entry_text,
+                            "_sort": entry.timestamp(),
+                            "scheduleDate": day["date"],
+                            "capability": "",
+                            "attribute": "",
+                            "value": "",
+                            "cameraTime": entry_text,
+                            "judgmentReason": f"{start_at:%m/%d %H:%M:%S} ~ {end_at:%m/%d %H:%M:%S} 재실 감지 없음",
+                            "verdict": "미탐",
+                        })
 
                 counts = self._idle_totals([{
                     "presentEvents": false_count,
                     "truePresentEvents": true_count,
+                    "pendingPresentEvents": pending_count,
                     "notPresentEvents": not_present_count,
+                    "missedPresentEvents": missed_count,
+                    "entryChecks": checked_count,
                     "episodes": episode_count,
                 }])
                 row = {
@@ -2142,20 +2320,37 @@ class State:
             })
 
         def device_order(row):
-            return (-row["presentEvents"], -int(bool(row["truePresentEvents"])), row["device"].lower())
+            return (
+                -row["presentEvents"], -row["missedPresentEvents"], -row["pendingPresentEvents"],
+                -int(bool(row["truePresentEvents"])), row["device"].lower(),
+            )
 
         device_results.sort(key=device_order)
+
+        def summarize_online(rows: list[dict[str, Any]]) -> dict[str, Any]:
+            selected = [row for row in rows if row["deviceId"] in online_ids]
+            return {
+                **self._idle_totals(selected),
+                "deviceCount": len(selected),
+                "falseDeviceCount": sum(row["presentEvents"] > 0 for row in selected),
+            }
+
         for day in daily:
             day["devices"].sort(key=device_order)
             day.update(self._idle_totals(day["devices"]))
             day["falseDevices"] = sum(row["presentEvents"] > 0 for row in day["devices"])
+            online_day = summarize_online(day["devices"])
+            online_day["falseWindowCount"] = int(online_day["presentEvents"] > 0)
+            day["onlineSensorSummary"] = online_day
 
-        for events in (false_events, true_events):
+        for events in (false_events, true_events, pending_events, missed_events):
             events.sort(key=lambda row: row["_sort"], reverse=True)
             for row in events:
                 del row["_sort"]
 
         totals = self._idle_totals(device_results)
+        online_summary = summarize_online(device_results)
+        online_summary["falseWindowCount"] = sum(day["onlineSensorSummary"]["falseWindowCount"] for day in daily)
         total_seconds = sum(day["seconds"] for day in daily)
         total_hours = total_seconds / 3600
         false_windows = sum(day["presentEvents"] > 0 for day in daily)
@@ -2167,12 +2362,17 @@ class State:
             "idleSeconds": total_seconds,
             "idleHours": round(total_hours, 2),
             "episodePerHour": round(totals["episodes"] / total_hours, 4) if total_hours else 0.0,
-            "deviceCount": len(devices),
+            "deviceCount": len(device_results),
             "falseDeviceCount": sum(row["presentEvents"] > 0 for row in device_results),
+            "referenceCameraExcluded": bool(reference_camera_id),
+            "onlineSensorSummary": online_summary,
+            "onlineSensorIds": sorted(online_ids),
             "daily": daily,
             "devices": device_results,
             "falseEvents": false_events,
             "trueEvents": true_events,
+            "pendingEvents": pending_events,
+            "missedEvents": missed_events,
             "falseRateRule": "오탐 Present / (오탐 Present + Not Present) × 100",
         }
 
@@ -2185,28 +2385,41 @@ class State:
         limit: int,
         windows: list[dict[str, Any]],
         history: dict[str, list[dict[str, Any]]] | None,
+        device_states: dict[str, str] | None,
     ) -> dict[str, Any]:
         devices, _, _ = self._select_devices(location_id, room_id)
         if not devices:
             raise DashboardError("선택한 Room에 Device가 없습니다.")
+        report_start = self._parse_idle_datetime(report_start_s)
+        report_end = self._parse_idle_datetime(report_end_s)
+        limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
         if history is None:
-            report_start = self._parse_idle_datetime(report_start_s)
-            report_end = self._parse_idle_datetime(report_end_s)
-            limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
             history = self._analysis_history(
                 location_id, room_id, devices, report_start_s, report_end_s, report_start, report_end, limit
             )
 
         camera = self._camera_person_crosscheck(location_id, room_id, devices, history)
         camera_id = camera["cameraId"]
-        considered = [d for d in devices if did(d) != camera_id]
+        if device_states is None:
+            device_states = self._idle_device_states(
+                devices, (location_id, room_id, report_start_s, report_end_s, limit)
+            )
+        tolerances = {field: camera[field] for field in CAMERA_TOLERANCE_FIELDS} if camera["enabled"] else None
+        entry_checks = self._idle_entry_checks(
+            windows, camera["entryTimes"], report_start, report_end, tolerances
+        ) if tolerances else None
+        result = self._summarize_idle_windows(
+            devices, history, windows, camera.get("match"),
+            device_states=device_states, entry_checks=entry_checks, limit=limit,
+            reference_camera_id=camera_id,
+        )
         return {
-            **self._summarize_idle_windows(considered, history, windows, camera.get("match")),
+            **result,
             "locationId": location_id,
             "roomId": room_id,
             "reportStart": report_start_s,
             "reportEnd": report_end_s,
-            "referenceCameraExcluded": bool(camera_id),
+            "cameraEntryCheck": tolerances,
             "cameraVerification": {
                 "enabled": camera["enabled"],
                 "cameraDeviceId": camera_id,
@@ -2218,9 +2431,9 @@ class State:
             },
             "rule": (
                 f"카메라 재실 구간 또는 입실 감지 전 {camera['entryBeforeSeconds']}초"
-                f"~후 {camera['entryAfterSeconds']}초 이내는 정탐"
+                f"~후 {camera['entryAfterSeconds']}초 이내는 정탐 · 퇴실 기록이 없는 지연 감지는 확인 필요"
                 if camera["enabled"]
-                else "지정한 무인구간 내 Present / motion active 발생 기준"
+                else "지정한 무인구간 내 재실 감지 기준"
             ),
         }
 
@@ -2235,6 +2448,7 @@ class State:
         idle_end_s: str,
         *,
         history: dict[str, list[dict[str, Any]]] | None = None,
+        device_states: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         if not self.inventory:
             raise DashboardError("먼저 SmartThings에 연결하세요.")
@@ -2255,7 +2469,7 @@ class State:
             "seconds": int((idle_end - idle_start).total_seconds()),
         }]
         result = self._analyze_configured_idle(
-            location_id, room_id, report_start_s, report_end_s, limit, windows, history
+            location_id, room_id, report_start_s, report_end_s, limit, windows, history, device_states
         )
         return {**result, "idleStart": idle_start_s, "idleEnd": idle_end_s}
 
@@ -2360,6 +2574,7 @@ class State:
         schedule_bounds: tuple[datetime, datetime] | None = None,
         *,
         history: dict[str, list[dict[str, Any]]] | None = None,
+        device_states: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         if not self.inventory:
             raise DashboardError("먼저 SmartThings에 연결하세요.")
@@ -2372,7 +2587,7 @@ class State:
         if not windows:
             raise DashboardError("현재 조회기간에 적용 가능한 무인시간대가 없습니다.")
         result = self._analyze_configured_idle(
-            location_id, room_id, report_start_s, report_end_s, limit, windows, history
+            location_id, room_id, report_start_s, report_end_s, limit, windows, history, device_states
         )
         return {
             **result,
@@ -2397,6 +2612,7 @@ class State:
         schedule_bounds: tuple[datetime, datetime] | None = None,
         *,
         history: dict[str, list[dict[str, Any]]] | None = None,
+        device_states: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Room별 SmartThings 카메라 기준으로 날짜별 실제 무인시간을 자동 산출한다.
 
@@ -2409,7 +2625,7 @@ class State:
         - motionSensor/motion/active   = 입실 보조 검증
 
         설정한 야간 시간은 카메라 Event를 찾는 탐색 기준으로만 사용하며,
-        기준 카메라는 DUT 오탐 Device 집계에서 제외한다.
+        카메라의 감지 기록은 무인구간 판정에 사용한 이벤트와 구분해서 집계한다.
         """
         ctx = self._camera_cached_context(
             location_id, room_id, report_start_s, report_end_s, limit, history=history
@@ -2417,6 +2633,9 @@ class State:
         report_start = ctx["reportStart"]
         report_end = ctx["reportEnd"]
         config = ctx["config"]
+        tolerances = self._camera_entry_tolerances(config)
+        before = timedelta(seconds=tolerances["entryBeforeSeconds"])
+        after = timedelta(seconds=tolerances["entryAfterSeconds"])
         min_gap_min = max(30, min(int(config.get("minGapMinutes") or 120), 720))
         margin_min = max(60, min(int(config.get("searchMarginMinutes") or 360), 720))
 
@@ -2446,6 +2665,7 @@ class State:
         # Consecutive exit records before the same entry describe one interval.
         # Keep the last exit so the period total cannot count it twice.
         entry_times = [entry["dt"] for entry in entries]
+        exit_times = [exit_event["dt"] for exit_event in exits]
         pairs_by_entry = {}
         for exit_event in exits:
             index = bisect_right(entry_times, exit_event["dt"])
@@ -2459,6 +2679,8 @@ class State:
                 pairs.append((exit_event, entry, seconds))
 
         resolved = []
+        resolved_entries = []
+        automatic_entries = {}
         unresolved = []
         used_pairs = set()
         margin = timedelta(minutes=margin_min)
@@ -2553,6 +2775,15 @@ class State:
                 "cameraConfidence": confidence,
                 "cameraGapSeconds": int(gap_sec),
             })
+            resolved_entries.append(entry_ev["dt"])
+            next_exit = bisect_right(exit_times, entry_ev["dt"])
+            scope_end = min(analysis_end, exit_times[next_exit]) if next_exit < len(exit_times) else analysis_end
+            automatic_entries[w["date"]] = AutomaticEntryWindow(
+                entry=entry_ev["dt"],
+                earliest=entry_ev["dt"] - before,
+                latest=entry_ev["dt"] + after,
+                scope_end=scope_end,
+            )
 
         if not resolved:
             raise DashboardError(
@@ -2561,10 +2792,22 @@ class State:
             )
         resolved.sort(key=lambda x: x["start"])
 
-        devices = [d for d in ctx["devices"] if did(d) != ctx["cameraId"]]
+        devices = ctx["devices"]
+        if device_states is None:
+            device_states = self._idle_device_states(
+                devices, (location_id, room_id, report_start_s, report_end_s, ctx["limit"])
+            )
         family_labels = {"person": "Person/Human", "presence": "Presence/Occupancy", "motion": "Motion"}
+        resolved_entries.sort()
+        entry_checks = self._idle_entry_checks(resolved, resolved_entries, report_start, report_end, tolerances)
+        result = self._summarize_idle_windows(
+            devices, ctx["data"], resolved,
+            device_states=device_states, entry_checks=entry_checks, limit=ctx["limit"],
+            automatic_entries=automatic_entries,
+            reference_camera_id=ctx["cameraId"],
+        )
         return {
-            **self._summarize_idle_windows(devices, ctx["data"], resolved),
+            **result,
             "locationId": location_id,
             "roomId": room_id,
             "reportStart": report_start_s,
@@ -2572,6 +2815,7 @@ class State:
             "scheduleStart": schedule_start_hm,
             "scheduleEnd": schedule_end_hm,
             "mode": "cameraAuto",
+            "cameraEntryCheck": tolerances,
             "camera": {
                 "deviceId": ctx["cameraId"],
                 "label": ctx["cameraLabel"],
@@ -2582,64 +2826,12 @@ class State:
             },
             "unresolvedCount": len(unresolved),
             "unresolved": unresolved,
-            "referenceCameraExcluded": True,
-            "rule": "카메라 퇴실 → 입실 사이 DUT Present / motion active 발생 기준",
+            "rule": (
+                f"카메라 퇴실 → 입실 사이 재실 감지 기준 · "
+                f"입실 전 {tolerances['entryBeforeSeconds']}초~후 {tolerances['entryAfterSeconds']}초는 정탐"
+            ),
             "falseRateRule": "Present / (Present + Not Present) × 100",
         }
-
-    def _add_online_idle_summary(
-        self,
-        result: dict[str, Any],
-        report_args: tuple[str, str, str, str, int],
-    ) -> None:
-        location_id, room_id, start_s, end_s, limit = report_args
-        devices, _, _ = self._select_devices(location_id, room_id)
-        analyzed_ids = {row["deviceId"] for row in result["devices"]}
-        snapshot = self._get_room_report_cache(*report_args)
-        if snapshot is not None:
-            history = snapshot.history
-            states = {row["deviceId"]: row.get("healthState") for row in snapshot.report["devices"]}
-        else:
-            limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
-            history = self._analysis_history(
-                location_id, room_id, devices, start_s, end_s,
-                self._parse_idle_datetime(start_s), self._parse_idle_datetime(end_s), limit,
-            )
-            health = self.get_device_health_batch([d for d in devices if did(d) in analyzed_ids])
-            states = {device_id: row.get("state") for device_id, row in health.items()}
-
-        camera_caps = {"cameraevent", "imagecapture", "videocapture", "videocapture2", "videostream"}
-        online_ids = set()
-        for device in devices:
-            device_id = did(device)
-            if device_id not in analyzed_ids or states.get(device_id) != "ONLINE":
-                continue
-            if camera_caps.intersection(cap.lower() for cap in self._extract_capabilities(device)):
-                continue
-            if any(
-                str(event.get("capability") or event.get("capabilityId") or "").lower() in camera_caps
-                for event in history.get(device_id, [])
-            ):
-                continue
-            online_ids.add(device_id)
-
-        def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
-            selected = [row for row in rows if row["deviceId"] in online_ids]
-            return {
-                **self._idle_totals(selected),
-                "deviceCount": len(selected),
-                "falseDeviceCount": sum(row["presentEvents"] > 0 for row in selected),
-            }
-
-        for day in result["daily"]:
-            day_summary = summarize(day["devices"])
-            day_summary["falseWindowCount"] = int(day_summary["presentEvents"] > 0)
-            day["onlineSensorSummary"] = day_summary
-        summary = summarize(result["devices"])
-        summary["falseWindowCount"] = sum(
-            day["onlineSensorSummary"]["falseWindowCount"] for day in result["daily"]
-        )
-        result["onlineSensorSummary"] = summary
 
     def analyze_idle_overview(
         self,
@@ -2651,14 +2843,16 @@ class State:
         options: IdleAnalysisOptions,
         *,
         history: dict[str, list[dict[str, Any]]] | None = None,
-        include_online_summary: bool = False,
+        device_states: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         report_args = (location_id, room_id, report_start_s, report_end_s, limit)
         if options.mode == "manual":
             if not options.start or not options.end:
                 raise DashboardError("마지막 실제 퇴실과 최초 실제 입실 시각을 입력하세요.")
             start, end = options.start, options.end
-            result = self.analyze_idle_false_alarms(*report_args, start, end, history=history)
+            result = self.analyze_idle_false_alarms(
+                *report_args, start, end, history=history, device_states=device_states
+            )
         elif options.mode in ("schedule", "camera"):
             if bool(options.start) != bool(options.end):
                 raise DashboardError("분석 기간의 시작과 종료를 모두 입력하세요.")
@@ -2668,17 +2862,17 @@ class State:
             schedule_args = (*report_args, options.daily_start, options.daily_end)
             if len(start) == len(end) == 10:
                 # Date selections include both starting dates of the recurring windows.
-                result = analyze(*schedule_args, start, end, history=history)
+                result = analyze(*schedule_args, start, end, history=history, device_states=device_states)
             else:
                 bounds = (self._parse_idle_datetime(start), self._parse_idle_datetime(end))
-                result = analyze(*schedule_args, schedule_bounds=bounds, history=history)
+                result = analyze(
+                    *schedule_args, schedule_bounds=bounds, history=history, device_states=device_states
+                )
         else:
             raise DashboardError("무인시간 분석 방식을 확인하세요.")
 
         scope = "직접 지정" if options.mode == "manual" else "기간 누적"
         result.update(idleStart=start, idleEnd=end, scope=scope)
-        if include_online_summary:
-            self._add_online_idle_summary(result, report_args)
         if options.day:
             day = next((row for row in result["daily"] if row["date"] == options.day), None)
             if day is None:
@@ -2697,9 +2891,106 @@ class State:
                 "falseDeviceCount": day["falseDevices"],
                 "falseEvents": [row for row in result["falseEvents"] if row["scheduleDate"] == options.day],
                 "trueEvents": [row for row in result["trueEvents"] if row["scheduleDate"] == options.day],
+                "pendingEvents": [row for row in result["pendingEvents"] if row["scheduleDate"] == options.day],
+                "missedEvents": [row for row in result["missedEvents"] if row["scheduleDate"] == options.day],
                 "daily": [day], "unresolved": [], "unresolvedCount": 0,
             }
         return result
+
+    def _previous_report_snapshot(
+        self, location_id: str, room_id: str, start: datetime, end: datetime, limit: int
+    ) -> tuple[str, str, ReportSnapshot]:
+        duration = end - start
+        if not timedelta(0) < duration <= timedelta(days=31):
+            raise DashboardError("리포트 조회기간은 0일 초과 31일 이하여야 합니다.")
+        previous_start = (start - duration).strftime("%Y-%m-%dT%H:%M")
+        previous_end = start.strftime("%Y-%m-%dT%H:%M")
+        args = (location_id, room_id, previous_start, previous_end, limit)
+        snapshot = self._get_room_report_cache(*args)
+        if snapshot is None:
+            snapshot = self.build_report(*args, comparison=True)
+        return previous_start, previous_end, snapshot
+
+    def analyze_previous_idle_history(
+        self,
+        location_id: str,
+        room_id: str,
+        report_start: str,
+        report_end: str,
+        limit: int,
+        options: IdleAnalysisOptions,
+    ) -> dict[str, Any]:
+        start = self._parse_idle_datetime(report_start)
+        end = self._parse_idle_datetime(report_end)
+        manual_start = manual_end = ""
+        if options.mode == "manual":
+            idle_start = self._parse_idle_datetime(options.start)
+            idle_end = self._parse_idle_datetime(options.end)
+            if not start <= idle_start < idle_end <= end:
+                raise DashboardError("직접 입력한 무인시간이 조회기간 안에 있어야 합니다.")
+            duration = end - start
+            manual_start = (idle_start - duration).strftime("%Y-%m-%d %H:%M:%S")
+            manual_end = (idle_end - duration).strftime("%Y-%m-%d %H:%M:%S")
+        elif options.mode not in ("schedule", "camera"):
+            raise DashboardError("무인시간 분석 방식을 확인하세요.")
+
+        devices, _, _ = self._select_devices(location_id, room_id)
+        device_states = self._idle_device_states(
+            devices, (location_id, room_id, report_start, report_end, limit)
+        )
+        previous_start, previous_end, snapshot = self._previous_report_snapshot(
+            location_id, room_id, start, end, limit
+        )
+        period = {"start": previous_start, "end": previous_end, "manualStart": manual_start, "manualEnd": manual_end}
+        config = self._camera_room_config(location_id, room_id)
+        reference_id = str(config.get("cameraDeviceId") or "")
+        reference = next((d for d in devices if did(d) == reference_id), None) if reference_id else None
+        previous_camera_events = snapshot.history.get(reference_id, [])
+        requires_person = options.mode != "camera" or (
+            reference is not None and self._camera_record_mode(reference, previous_camera_events, config) == "person"
+        )
+        if reference is not None and (
+            not previous_camera_events or (
+                requires_person and not any(self._camera_event_class(event, strict_person=True) for event in previous_camera_events)
+            )
+        ):
+            return {
+                **period,
+                "unavailableReason": f"{label(reference)}의 해당 기간 기록 없음",
+                "devices": [],
+            }
+        comparison_args = (location_id, room_id, previous_start, previous_end, limit)
+        if options.mode == "manual":
+            result = self.analyze_idle_false_alarms(
+                *comparison_args, manual_start, manual_end, history=snapshot.history, device_states=device_states
+            )
+        else:
+            analyze = self.analyze_idle_camera_auto if options.mode == "camera" else self.analyze_idle_schedule
+            result = analyze(
+                *comparison_args, options.daily_start, options.daily_end,
+                history=snapshot.history, device_states=device_states,
+            )
+        report_devices = {row["deviceId"]: row for row in snapshot.report["devices"]}
+        times_by_device = defaultdict(list)
+        for row in result["falseEvents"]:
+            times_by_device[row["deviceId"]].append(row["time"])
+        devices = []
+        for row in result["devices"]:
+            device_id = row["deviceId"]
+            report_device = report_devices.get(device_id, {})
+            devices.append({
+                "deviceId": device_id,
+                "count": row["presentEvents"],
+                "pendingCount": row["pendingPresentEvents"],
+                "times": times_by_device[device_id],
+                "hasPresenceHistory": bool(report_device.get("counts", {}).get("presence_total")),
+                "truncated": bool(report_device.get("truncated")),
+            })
+        return {
+            **period,
+            "unresolvedCount": result.get("unresolvedCount", 0),
+            "devices": devices,
+        }
 
     def job_status(self, job_id: str) -> dict[str, Any]:
         with self.lock:
@@ -2740,48 +3031,13 @@ class State:
         if "all" in selected:
             return [dict(x) for x in rows]
 
-        def category(row: dict[str, Any]) -> str:
-            cap = str(row.get("capability") or "")
-            attr = str(row.get("attribute") or "")
-            val = str(row.get("value") or "").lower().replace('"', "").strip()
-            if cap == "illuminanceMeasurement" and attr == "illuminance":
-                return "illuminance"
-            if cap == "temperatureMeasurement" and attr == "temperature":
-                return "temperature"
-            if cap == "relativeHumidityMeasurement" and attr == "humidity":
-                return "humidity"
-            if cap == "presenceSensor" and attr == "presence":
-                if val == "present": return "presence"
-                if val in ("not present","not_present","notpresent"): return "absence"
-
-            if cap == "motionSensor" and attr == "motion":
-                if val == "active": return "presence"
-                if val == "inactive": return "absence"
-
-            # IP Camera person state:
-            # cameraEvent/event/person          = 재실
-            # cameraEvent/event/personDisappear = 퇴실
-            if cap == "cameraEvent" and attr == "event":
-                compact = re.sub(r"[\s_\-]+", "", val)
-                if compact in ("person", "persondetected", "human", "humandetected"):
-                    return "presence"
-                if compact in (
-                    "persondisappear", "persondisappeared", "personnotdetected",
-                    "humandisappear", "humandisappeared", "humannotdetected",
-                ):
-                    return "absence"
-
-            return "other"
-
+        presence_modes = {"presence_present": "presence", "presence_not_present": "absence"}
         selected_set = set(selected)
         result = []
         for row in rows:
-            cat = category(row)
-            if "aggregate" in selected_set and bool(row.get("aggregate")):
-                result.append(dict(row)); continue
-            if "other" in selected_set and cat == "other":
-                result.append(dict(row)); continue
-            if cat in selected_set:
+            key = row.get("eventKey") or "other"
+            mode_key = presence_modes.get(key, key)
+            if mode_key in selected_set or ("aggregate" in selected_set and row.get("aggregate")):
                 result.append(dict(row))
         return result
 
@@ -2832,7 +3088,7 @@ class State:
 
         오탐 분석:
         - 마지막 실제 퇴실 ~ 최초 실제 입실 무인시간
-        - Present / motion active를 오탐 후보로 집계
+        - 기기별 재실 이벤트를 오탐 후보로 집계
         """
         def parse_local(value: str) -> datetime:
             try:
@@ -2865,24 +3121,18 @@ class State:
         self.attach_health_to_report(current, force=True)
 
         report_args = (location_id, room_id, start_s, end_s, limit)
+        device_states = {row["deviceId"]: row["healthState"] for row in current["devices"]}
         if idle_options is None:
             idle = self.analyze_idle_false_alarms(
-                *report_args, idle_start_s, idle_end_s, history=snapshot.history
+                *report_args, idle_start_s, idle_end_s, history=snapshot.history, device_states=device_states
             )
         else:
-            idle = self.analyze_idle_overview(*report_args, idle_options, history=snapshot.history)
-
-        duration = end_dt - start_dt
-        previous_end = start_dt
-        previous_start = start_dt - duration
-        prev_start_s = previous_start.strftime("%Y-%m-%dT%H:%M")
-        prev_end_s = previous_end.strftime("%Y-%m-%dT%H:%M")
-
-        previous_snapshot = self._get_room_report_cache(location_id, room_id, prev_start_s, prev_end_s, limit)
-        if previous_snapshot is None:
-            previous_snapshot = self.build_report(
-                location_id, room_id, prev_start_s, prev_end_s, limit, comparison=True
+            idle = self.analyze_idle_overview(
+                *report_args, idle_options, history=snapshot.history, device_states=device_states
             )
+        prev_start_s, prev_end_s, previous_snapshot = self._previous_report_snapshot(
+            location_id, room_id, start_dt, end_dt, limit
+        )
         previous = previous_snapshot.report
 
         cur_sum = self._sum_report_counts(current)
@@ -3015,7 +3265,10 @@ class State:
         )
 
         false_present = int(idle.get("presentEvents", 0) or 0)
-        present_total = int(cur_sum.get("presence_present", 0) or 0)
+        present_total = sum(
+            int(d.get("counts", {}).get("presence_present", 0) or 0)
+            for d in current["devices"] if d["deviceId"] in false_by_id
+        )
         false_share = (
             round(false_present / present_total * 100.0, 1)
             if present_total > 0 else 0.0
@@ -3342,7 +3595,7 @@ class State:
         devices: list[dict[str, Any]],
         data: dict[str, list[dict[str, Any]]],
     ) -> dict[str, Any]:
-        """Match sensor detections against camera entries and completed occupancy periods."""
+        """Classify observed sensor detections using camera entry, occupancy and exit history."""
         config = self._camera_room_config(location_id, room_id)
         camera_id = str(config.get("cameraDeviceId") or "")
         tolerances = self._camera_entry_tolerances(config)
@@ -3380,9 +3633,13 @@ class State:
                 dt = evt_time(e)
                 if dt is not None:
                     transitions.append((dt, state[1]))
+        if not transitions:
+            raise DashboardError(f"연동 카메라 {label(camera)}의 조회기간에 person/personDisappear 기록이 없습니다.")
 
         transitions.sort(key=lambda event: event[0])
         person_times: list[datetime] = []
+        entry_times: list[datetime] = []
+        exit_times: list[datetime] = []
         occupied_periods: list[tuple[datetime, datetime]] = []
         entry = None
         for dt, present in transitions:
@@ -3390,13 +3647,15 @@ class State:
                 person_times.append(dt)
                 if entry is None:
                     entry = dt
-            elif entry is not None:
-                if entry < dt:
+                    entry_times.append(dt)
+            else:
+                exit_times.append(dt)
+                if entry is not None and entry < dt:
                     occupied_periods.append((entry, dt))
                 entry = None
         occupied_starts = [start for start, _ in occupied_periods]
 
-        def match(dt: datetime) -> tuple[bool, datetime | None, float | None]:
+        def match(dt: datetime) -> tuple[str, datetime | None]:
             index = bisect_left(person_times, dt)
             nearby_entries = (
                 pt for pt in person_times[max(0, index - 1):index + 1]
@@ -3404,14 +3663,19 @@ class State:
             )
             nearest = min(nearby_entries, key=lambda pt: abs(pt - dt), default=None)
             if nearest is not None:
-                return True, nearest, abs((dt - nearest).total_seconds())
+                return "entry_window", nearest
 
             index = bisect_right(occupied_starts, dt) - 1
             if index >= 0:
                 start, end = occupied_periods[index]
                 if dt < end:
-                    return True, start, (dt - start).total_seconds()
-            return False, None, None
+                    return "confirmed_occupancy", start
+            if entry is not None and entry <= dt:
+                return "unconfirmed_exit", entry
+            index = bisect_right(exit_times, dt) - 1
+            if index >= 0:
+                return "after_exit", exit_times[index]
+            return "outside_camera_window", None
 
         return {
             "enabled": True,
@@ -3419,6 +3683,7 @@ class State:
             "cameraLabel": label(camera),
             **verification,
             "personTimes": person_times,
+            "entryTimes": entry_times,
             "rawEventCount": len(camera_events),
             "personEventCount": len(person_times),
             "match": match,
@@ -3437,6 +3702,12 @@ class State:
         cameraEvent의 person/personDisappear를 1순위로 사용하고,
         motionSensor는 자동 무인시간 판정의 보조 검증 및 fallback으로 사용한다.
         """
+        if strict_person:
+            key = event_key(e, is_camera=True)
+            if key in ("presence_present", "presence_not_present"):
+                return "person", key == "presence_present"
+            return None
+
         cap = str(e.get("capability") or e.get("capabilityId") or "").strip().lower()
         attr = str(e.get("attribute") or e.get("attributeName") or "").strip().lower()
         raw = e.get("value")
@@ -3457,9 +3728,6 @@ class State:
                 "humandisappear", "humandisappeared", "humannotdetected",
             ):
                 return "person", False
-
-        if strict_person:
-            return None
 
         if cap == "motionsensor" and attr == "motion":
             if compact == "active":
@@ -3516,6 +3784,8 @@ class State:
             if not cls:
                 continue
             family, positive = cls
+            if family == "person" and self._camera_event_class(e, strict_person=True) is None:
+                continue
             dt = evt_time(e)
             if dt is None:
                 continue
@@ -3601,7 +3871,7 @@ class State:
         camera_events = data.get(camera_id, [])
         family, camera_rows = self._camera_activity_events(
             camera_events,
-            str(saved.get("eventMode") or "auto"),
+            self._camera_record_mode(camera, camera_events, saved),
         )
         camera_all_rows = []
         for e in camera_events:
@@ -3838,30 +4108,43 @@ class State:
 
         idle_rows = []
         for x in idle.get("devices", []):
-            bad = int(x.get("presentEvents", 0) or 0) > 0
+            pending = x.get("pendingPresentEvents", 0)
+            pending_note = f"<div class='previous-all-note'>확인 필요 {esc(pending)}건</div>" if pending else ""
+            verdict_class = "bad" if x["verdict"] in ("오탐", "미탐") else "warnhealth" if x["verdict"] == "확인 필요" else "good"
             idle_rows.append(
                 "<tr>"
                 f"<td>{esc(x.get('device'))}</td>"
-                f"<td class='num'>{esc(x.get('presentEvents'))}</td>"
+                f"<td class='num'>{esc(x.get('presentEvents'))}{pending_note}</td>"
                 f"<td class='num'>{esc(x.get('notPresentEvents'))}</td>"
                 f"<td class='num'>{esc(x.get('episodes'))}</td>"
                 f"<td>{esc(x.get('firstFalse') or '-')}</td>"
                 f"<td>{esc(x.get('lastFalse') or '-')}</td>"
                 f"<td>{esc(dur(x.get('maxEpisodeSeconds')))}</td>"
-                f"<td class='{'bad' if bad else 'good'}'>{esc(x.get('verdict'))}</td>"
+                f"<td class='num'>{x['missedPresentEvents'] if x['entryChecks'] else '—'}</td>"
+                f"<td class='{verdict_class}'>{esc(x.get('verdict'))}</td>"
                 "</tr>"
             )
 
         event_rows = []
-        for x in idle.get("falseEvents", []):
+        detail_events = (
+            idle["falseEvents"] + idle["pendingEvents"] + idle["missedEvents"]
+            + [row for row in idle["trueEvents"] if row["cameraReason"] == "confirmed_occupancy"]
+        )
+        for x in sorted(detail_events, key=lambda row: row["time"], reverse=True):
+            verdict_class = "bad" if x["verdict"] in ("오탐", "미탐") else "warnhealth" if x["verdict"] == "확인 필요" else "good"
+            missed = x["verdict"] == "미탐"
+            time_source = "<div class='previous-all-note'>카메라 입실</div>" if missed else ""
+            camera_note = f"<div class='previous-all-note'>{esc(x['cameraTime'])}</div>" if not missed else ""
             event_rows.append(
                 "<tr>"
-                f"<td>{esc(x.get('time'))}</td>"
+                f"<td>{esc(x.get('time'))}{time_source}</td>"
                 f"<td>{esc(x.get('device'))}</td>"
                 f"<td>{esc(x.get('capability'))}</td>"
                 f"<td>{esc(x.get('attribute'))}</td>"
                 f"<td>{esc(x.get('value'))}</td>"
-                "<td class='bad'>오탐</td>"
+                f"<td class='{verdict_class}'>{esc(x['verdict'])}</td>"
+                f"<td>{esc(x['judgmentReason'] or '—')}"
+                f"{camera_note}</td>"
                 "</tr>"
             )
 
@@ -3879,8 +4162,17 @@ class State:
         overall_red = summary.get("reductionPct")
         false_present = int(summary.get("falsePresent", 0) or 0)
         false_episode = int(summary.get("falseEpisodes", 0) or 0)
-        false_status = "오탐 확인" if false_present > 0 else "오탐 없음"
-        false_status_class = "bad" if false_present > 0 else "good"
+        pending_present = idle["pendingPresentEvents"]
+        pending_note = f" · 확인 필요 {pending_present}건" if pending_present else ""
+        missed_note = ""
+        if entry_check := idle.get("cameraEntryCheck"):
+            missed_count = f"{idle['missedPresentEvents']}건" if idle["entryChecks"] else "판정 가능 구간 없음"
+            missed_note = (
+                f"<br>미탐 {missed_count} · 카메라 입실 전 {entry_check['entryBeforeSeconds']}초"
+                f"~후 {entry_check['entryAfterSeconds']}초 이내 재실 감지 없음"
+            )
+        false_status = "오탐 확인" if false_present else "확인 필요" if pending_present else "오탐 없음"
+        false_status_class = "bad" if false_present else "warnhealth" if pending_present else "good"
 
         report_html = f"""<!doctype html>
 <html lang="ko">
@@ -4016,10 +4308,10 @@ class State:
 <section class="page">
   <div class="topline"><h2>무인시간 오탐지 분석</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
   <div class="meta">
-    {esc(idle.get('scope') or '무인시간')} {esc(idle.get('idleStart'))} ~ {esc(idle.get('idleEnd'))}
-    &nbsp;|&nbsp; 적용 {esc(idle.get('windowCount'))}구간 · 총 무인시간 {esc(dur(idle.get('idleSeconds')))}
+    {esc(idle.get('scope') or '무인시간')} {esc(idle.get('idleStart'))} ~ {esc(idle.get('idleEnd'))} · OFFLINE 제외
+    &nbsp;|&nbsp; 적용 {esc(idle.get('windowCount'))}구간 · 총 무인시간 {esc(dur(idle.get('idleSeconds')))}{pending_note}
     {f" · 카메라 판정 보류 {esc(idle['unresolvedCount'])}일" if idle.get("unresolvedCount") else ""}<br>
-    {esc(idle.get('rule'))}
+    {esc(idle.get('rule'))}{missed_note}
   </div>
   <div class="cards">
     <div class="card"><div class="k">오탐 Present</div><div class="v {'bad' if false_present else 'good'}">{false_present}</div></div>
@@ -4028,18 +4320,17 @@ class State:
     <div class="card"><div class="k">Present 대비 오탐</div><div class="v {'bad' if float(summary.get('falseSharePct',0) or 0) else 'good'}">{esc(summary.get('falseSharePct'))}%</div></div>
   </div>
   <table>
-    <thead><tr><th>Device</th><th>오탐 Present</th><th>Not Present</th><th>Episode</th><th>최초 오탐</th><th>마지막 오탐</th><th>최대 유지</th><th>판정</th></tr></thead>
+    <thead><tr><th>Device</th><th>오탐 Present</th><th>Not Present</th><th>Episode</th><th>최초 오탐</th><th>마지막 오탐</th><th>최대 유지</th><th>미탐</th><th>판정</th></tr></thead>
     <tbody>{''.join(idle_rows)}</tbody>
   </table>
   <div class="footer"><span>Page 4</span><span>SAMJIN Confidential</span></div>
 </section>
 
 <section class="page">
-  <div class="topline"><h2>오탐 Event 상세</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
-  <div class="meta">무인시간 중 오탐으로 판정된 Present / motion active 원시 이벤트</div>
+  <div class="topline"><h2>오탐·미탐 및 지연 감지 상세</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
   <table>
-    <thead><tr><th>Time</th><th>Device</th><th>Capability</th><th>Attribute</th><th>Value</th><th>판정</th></tr></thead>
-    <tbody>{''.join(event_rows) if event_rows else "<tr><td colspan='6' style='text-align:center'>오탐 Event 없음</td></tr>"}</tbody>
+    <thead><tr><th>Time</th><th>Device</th><th>Capability</th><th>Attribute</th><th>Value</th><th>판정</th><th>판정 근거</th></tr></thead>
+    <tbody>{''.join(event_rows) if event_rows else "<tr><td colspan='7' style='text-align:center'>오탐·미탐 및 지연 감지 기록 없음</td></tr>"}</tbody>
   </table>
   <div class="footer"><span>Page 5</span><span>SAMJIN Confidential</span></div>
 </section>
@@ -4049,7 +4340,7 @@ class State:
   <div class="conclusion">
     <div class="row"><div class="head">검토 항목</div><div class="head">결과</div><div class="head">판단</div></div>
     <div class="row"><div>Report Count</div><div>ONLINE Rating 현재 {esc(summary.get('ratingOnlineCurrentTotal'))} / 이전 {esc(summary.get('ratingOnlinePreviousTotal'))} / 감소율 {pct(overall_red)} · 전체 현재 {esc(summary.get('currentTotal'))} / 전체 이전 {esc(summary.get('previousTotal'))}</div><div class="{pct_class(overall_red)}">{'감소' if (overall_red is not None and float(overall_red)>0) else ('증가' if (overall_red is not None and float(overall_red)<0) else '동일/비교')}</div></div>
-    <div class="row"><div>무인시간 오탐</div><div>Present {false_present}건 / Episode {false_episode}회 / Device {esc(summary.get('falseDevices'))}대</div><div class="{false_status_class}">{false_status}</div></div>
+    <div class="row"><div>무인시간 오탐</div><div>Present {false_present}건 / Episode {false_episode}회 / Device {esc(summary.get('falseDevices'))}대{pending_note}</div><div class="{false_status_class}">{false_status}</div></div>
     <div class="row"><div>Device 연결상태</div><div>Offline {esc(summary.get('offlineDevices'))}/{esc(summary.get('healthDeviceCount'))}대 / Report Online {esc(summary.get('onlineReportCount'))} · Offline {esc(summary.get('offlineReportCount'))} / Health 확인 {esc(summary.get('healthCheckedAt'))}</div><div class="{'bad' if int(summary.get('offlineDevices',0) or 0) else 'good'}">{'오프라인 확인' if int(summary.get('offlineDevices',0) or 0) else '정상'}</div></div>
     <div class="row"><div>Report 감소 최대 Device</div><div>{reduced_text}</div><div>감소 기여</div></div>
     <div class="row"><div>Report 증가 Device</div><div>{increased_text}</div><div>추가 확인</div></div>
@@ -4287,13 +4578,26 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .idle-note{font-size:12px;color:#475467;padding:9px 14px;background:#f9fafb;border-bottom:1px solid #eaecf0}
 .idle-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;padding:12px 14px}
 .idle-summary .sumcard{margin:0}
+.idle-summary-head{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;padding:10px 14px 0}
+.idle-summary-head .idle-section-title{padding:0}
+.idle-summary-picker summary{min-width:0;font-size:13px;cursor:pointer}
+.idle-summary-picker .multi-filter-menu{left:0;right:auto;min-width:min(260px,calc(100vw - 64px))}
+.idle-summary-picker[open] .multi-filter-menu{display:block}
+.idle-summary-picker label{overflow-wrap:anywhere}
 .idle-verdict-ok{color:#067647;font-weight:800}
 .idle-verdict-bad{color:#b42318;font-weight:800}
+.idle-verdict-pending{color:#93370d;font-weight:800}
 .idle-detail{padding:0 14px 14px}
 .idle-detail summary{cursor:pointer;font-weight:800;padding:9px 0;color:#344054}
 .idle-event-table{border:1px solid #eaecf0;border-radius:9px;overflow:auto;max-height:340px}
 .idle-section-title{font-size:12px;font-weight:800;color:#344054;padding:10px 14px 6px}
 .idle-day-link{color:#175cd3;background:none;padding:0;text-decoration:underline;text-underline-offset:2px;font-weight:700}
+.idle-previous-note{color:#475467;font-size:12px;padding:0 14px 8px}
+.idle-previous-dialog{width:min(480px,calc(100% - 32px));border:1px solid #d0d5dd;border-radius:12px;padding:16px;color:#182230}
+.idle-previous-dialog::backdrop{background:#10182866}
+.idle-previous-dialog header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.idle-previous-dialog h3{margin:0;overflow-wrap:anywhere}
+.idle-previous-dialog ol{padding-left:28px;max-height:50vh;overflow:auto;font-variant-numeric:tabular-nums;line-height:1.8}
 .idle-views [aria-pressed=true]{background:#eaf1ff;color:#1849a9;box-shadow:inset 0 0 0 1px #b9cef6}
 .idle-views .idle-fields{align-items:center}
 .idle-box [hidden]{display:none}
@@ -4311,6 +4615,8 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .fluct-meta{font-size:11px;color:#667085;margin-bottom:8px}
 .chart-wrap{position:relative;min-height:332px}
 .fluct-svg{display:block;width:100%;height:332px;cursor:crosshair}
+.chart-wrap.can-pan .fluct-svg{cursor:grab;touch-action:pan-y;user-select:none}
+.chart-wrap.is-panning,.chart-wrap.is-panning .fluct-svg{cursor:grabbing;user-select:none}
 .chart-plot{fill:#f8fafc}
 .chart-axis{stroke:#64748b;stroke-width:1}
 .chart-grid{stroke:#cbd5e1;stroke-width:1}
@@ -4461,14 +4767,26 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
           <select id="idleDay" onchange="renderIdleResults()"></select>
         </div>
       </div>
-      <div id="idleSummaryScope" class="idle-section-title">요약 · ONLINE 센서 기준</div>
+      <div id="idleSummaryHead" class="idle-summary-head">
+        <div id="idleSummaryScope" class="idle-section-title" aria-live="polite">요약 · ONLINE 기기 기준</div>
+        <details id="idleSummaryPicker" class="multi-filter idle-summary-picker" hidden>
+          <summary class="multi-filter-btn">요약 기기 선택 <span id="idleSummarySelectionCount"></span></summary>
+          <div class="multi-filter-menu">
+            <div class="multi-filter-actions">
+              <button type="button" class="ghost" id="idleSummarySelectAll">전체 선택</button>
+              <button type="button" class="ghost" id="idleSummaryClearSelection">선택 해제</button>
+            </div>
+            <div id="idleSummarySensorOptions"></div>
+          </div>
+        </details>
+      </div>
       <div id="idleSummary" class="idle-summary"></div>
 
       <div id="idleDaysSection">
-        <div class="idle-section-title">날짜별 결과 · ONLINE 센서 기준 · 날짜를 누르면 일별 상세를 엽니다</div>
+        <div class="idle-section-title">날짜별 결과 · ONLINE 분석 기기 기준 · 날짜를 누르면 일별 상세를 엽니다</div>
         <div style="overflow:auto">
           <table>
-            <thead><tr><th>기준일</th><th>적용 시간</th><th>무인시간</th><th>오탐 Present</th><th>Not Present</th><th>오탐 Episode</th><th>오탐 Device</th><th>오탐율</th><th>판정</th></tr></thead>
+            <thead><tr><th>기준일</th><th>적용 시간</th><th>무인시간</th><th>오탐 Present</th><th>Not Present</th><th>오탐 Episode</th><th>오탐 Device</th><th>오탐율</th><th>미탐</th><th>판정</th></tr></thead>
             <tbody id="idleDayRows"></tbody>
           </table>
         </div>
@@ -4476,20 +4794,30 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 
       <div id="idleDevicesSection">
         <div id="idleDeviceTitle" class="idle-section-title">Device별 결과</div>
+        <div id="idlePreviousHint" class="idle-previous-note" role="status"></div>
         <div style="overflow:auto">
           <table>
-            <thead><tr><th>Room</th><th>Device</th><th>오탐 Present</th><th>Not Present</th><th>오탐 Episode</th><th>오탐 구간</th><th>오탐율</th><th>최초 오탐</th><th>마지막 오탐</th><th>최대 유지시간</th><th>판정</th></tr></thead>
+            <thead><tr><th>Room</th><th>Device</th><th>오탐 Present</th><th>Not Present</th><th>오탐 Episode</th><th>오탐 구간</th><th>오탐율</th><th>최초 오탐</th><th>마지막 오탐</th><th>최대 유지시간</th><th>미탐</th><th>판정</th><th>이전 오탐 이력</th></tr></thead>
             <tbody id="idleDeviceRows"></tbody>
           </table>
         </div>
       </div>
 
+      <dialog id="idlePreviousDialog" class="idle-previous-dialog" aria-labelledby="idlePreviousTitle">
+        <header>
+          <h3 id="idlePreviousTitle"></h3>
+          <form method="dialog"><button class="ghost" autofocus>닫기</button></form>
+        </header>
+        <p id="idlePreviousDetails"></p>
+        <ol id="idlePreviousTimes"></ol>
+      </dialog>
+
       <div id="idleEventsSection" class="idle-detail">
         <details id="idleDetailBox">
-          <summary>오탐 Present 이벤트 상세 <span id="idleEventCount" class="pill">0건</span></summary>
+          <summary>오탐·미탐 및 지연 감지 상세 <span id="idleEventCount" class="pill">오탐 0건</span></summary>
           <div class="idle-event-table">
             <table>
-              <thead><tr><th>기준일</th><th>Time</th><th>Device</th><th>Capability</th><th>Attribute</th><th>Value</th><th>판정</th></tr></thead>
+              <thead><tr><th>기준일</th><th>Time</th><th>Device</th><th>Capability</th><th>Attribute</th><th>Value</th><th>판정</th><th>판정 근거</th></tr></thead>
               <tbody id="idleEventRows"></tbody>
             </table>
           </div>
@@ -4520,7 +4848,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
         <button id="chartResetZoom" type="button" class="ghost" onclick="resetChartZoom()" disabled>전체 보기</button>
       </div>
       <div class="fluct-meta chart-zoom-help">
-        <span>그래프 위에서 휠 ↑ 확대 · 휠 ↓ 축소</span>
+        <span>그래프 위에서 휠 ↑ 확대 · 휠 ↓ 축소 · 확대 후 좌우로 드래그</span>
         <span>재실·퇴실은 감지 시각을 점으로, 확대 시 전환이 확인된 구간을 선으로 표시합니다.</span>
         <span id="chartZoomRange" class="chart-zoom-range" hidden></span>
       </div>
@@ -4647,7 +4975,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
         <div class="field" style="min-width:0"><label>기준 카메라 Device</label><select id="cameraDeviceSelect"><option value="">카메라 선택</option></select></div>
         <div class="field" style="min-width:0"><label>감지 Event 기준</label>
           <select id="cameraEventMode">
-            <option value="auto">자동 (Camera person/personDisappear 우선 → Motion)</option>
+            <option value="auto">자동 (장치 이벤트 기준)</option>
             <option value="person">Person / Human</option>
             <option value="presence">Presence / Occupancy</option>
             <option value="motion">Motion active</option>
@@ -4665,10 +4993,11 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
           <input id="cameraEntryAfter" type="number" min="0" max="600" step="1" value="60" required aria-describedby="cameraCrosscheckHelp">
         </div>
       </div>
-      <div id="cameraCrosscheckHelp" class="extra-help">매일 같은 시간대 및 실제 퇴실·입실 직접 입력 분석에서 카메라 재실 구간이나 입실 시각 전후의 허용 시간에 들어오는 Present를 정탐으로 집계합니다.</div>
+      <div id="cameraCrosscheckHelp" class="extra-help">카메라 기준 자동에서도 입실 감지 전후 허용 범위에 들어온 재실 감지를 정탐으로 집계합니다. 매일 같은 시간대와 실제 퇴실·입실 직접 입력은 카메라 재실·퇴실 기록도 함께 확인합니다.</div>
+      <div class="extra-help">카메라 입실 전후 허용 범위가 조회기간 안에 들어오고 재실 감지가 없으면 센서별로 미탐 1건을 집계합니다.</div>
       <div class="extra-help">
         자동 분석은 기준 야간시간과 가장 크게 겹치는 Camera 퇴실→입실 구간을 찾습니다.\n        cameraEvent personDisappear를 마지막 실제 퇴실, 다음 person을 최초 실제 입실로 사용하며 motion inactive/active는 보조 검증합니다.
-        기준 카메라는 재실센서 오탐 Device 집계에서 제외됩니다.
+        카메라의 재실·퇴실 건수는 사람 감지(person)와 해제(personDisappear) 기록으로 집계합니다.
       </div>
     </div>
     <div class="extra-foot">
@@ -4779,7 +5108,7 @@ async function getJSON(url){let r;try{r=await fetch(url,{cache:"no-store"})}catc
 async function status(){
   try{
     const s=await getJSON("/api/status");
-    $("status").innerHTML=`<span id="serverPill" class="pill good">서버 연결</span><span class="pill good">CLI 정상</span><span class="pill">앱 v${esc(s.appVersion)}</span><span class="pill">CLI ${esc(s.cliVersion||"-")}</span><span class="pill">${esc(s.cliPath||"-")}</span><span class="pill">${s.inventoryLoaded?"장소/장치 로드됨":"목록 미로드"}</span>`;
+    $("status").innerHTML=`<span id="serverPill" class="pill good">서버 연결</span><span class="pill good">CLI 정상</span><span class="pill">앱 V${esc(s.appVersion)}</span><span class="pill">CLI ${esc(s.cliVersion||"-")}</span><span class="pill">${esc(s.cliPath||"-")}</span><span class="pill">${s.inventoryLoaded?"장소/장치 로드됨":"목록 미로드"}</span>`;
   }catch(e){
     const old=$("status").innerHTML;
     if(old){
@@ -4898,9 +5227,11 @@ async function logoutSmartThings(){
   busy(true);
   msg("로그아웃 중입니다. CLI 세션과 Dashboard 캐시를 초기화합니다.","info");
 
+  let versionPill="";
   try{
     // 1) SmartThings CLI session + dashboard cache clear
-    await getJSON("/api/logout");
+    const result=await getJSON("/api/logout");
+    versionPill=`<span class="pill">앱 V${esc(result.appVersion)}</span>`;
 
     // 2) Reset browser dashboard state
     inventory=null;
@@ -4936,7 +5267,7 @@ async function logoutSmartThings(){
     if($("chartSingleLegend")) $("chartSingleLegend").innerHTML="";
     if($("chartAllLegend")) $("chartAllLegend").innerHTML="";
 
-    $("status").innerHTML=`<span class="pill">CLI 로그아웃 완료</span><span class="pill">Samsung Account 로그인 대기</span><span class="pill">앱 v1.6.6</span>`;
+    $("status").innerHTML=`<span class="pill">CLI 로그아웃 완료</span><span class="pill">Samsung Account 로그인 대기</span>${versionPill}`;
 
     // 3) Immediately start a fresh SmartThings/Samsung Account authorization flow.
     // load_inventory(force_login=True) performs CLI logout once more safely,
@@ -4949,7 +5280,7 @@ async function logoutSmartThings(){
   }catch(e){
     // Logout itself may have succeeded even if the user cancels the new login.
     msg("CLI/Dashboard 로그아웃은 완료되었습니다. Samsung Account 로그인은 완료되지 않았습니다: "+e.message,"warn");
-    $("status").innerHTML=`<span class="pill">로그아웃됨</span><span class="pill">로그인 필요</span><span class="pill">앱 v1.6.6</span>`;
+    $("status").innerHTML=`<span class="pill">로그아웃됨</span><span class="pill">로그인 필요</span>${versionPill}`;
     $("pageTitle").textContent="로그인 필요";
     $("pageSub").textContent="상단의 [연결 / 로그인]을 눌러 Samsung Account 로그인을 다시 시작하세요.";
   }finally{
@@ -4979,6 +5310,7 @@ let fluctuationData=null;
 const chartColors=["#1d4ed8","#b91c1c","#047857","#6d28d9","#b45309","#0e7490","#be123c","#4338ca","#4d7c0f","#9e268b","#0f766e","#c2410c"];
 const chartLeft=64,chartRight=40;
 let chartDrawFrame=0;
+let chartPan=null;
 const chartTimestamp=new Intl.DateTimeFormat("ko-KR",{
   year:"numeric",month:"2-digit",day:"2-digit",
   hour:"2-digit",minute:"2-digit",second:"2-digit",
@@ -5002,26 +5334,8 @@ function isPresenceMetric(metric){
 
 function rawNumericValue(row,metric){
   if(isPresenceMetric(metric)){
-    const cap=String(row.capability||"").trim();
-    const attr=String(row.attribute||"").trim();
-    const v=String(row.value||"").toLowerCase().replaceAll('"',"").trim();
-    const compact=v.replace(/[\s_\-]+/g,"");
-
-    // Presence sensor
-    if(v==="present") return 1;
-    if(v==="not present"||v==="not_present"||v==="notpresent") return 0;
-
-    // Motion sensor
-    if(cap==="motionSensor" && attr==="motion"){
-      if(compact==="active") return 1;
-      if(compact==="inactive") return 0;
-    }
-
-    // IP Camera person state
-    if(cap==="cameraEvent" && attr==="event"){
-      if(["person","persondetected","human","humandetected"].includes(compact)) return 1;
-      if(["persondisappear","persondisappeared","personnotdetected","humandisappear","humandisappeared","humannotdetected"].includes(compact)) return 0;
-    }
+    if(row.eventKey==="presence_present")return 1;
+    if(row.eventKey==="presence_not_present")return 0;
     return null;
   }
   const n=parseFloat(String(row.value??"").replace(/[^0-9+\-.eE]/g,""));
@@ -5030,22 +5344,11 @@ function rawNumericValue(row,metric){
 
 function rawChartEventLabel(row,metric){
   if(!isPresenceMetric(metric))return "";
-  const cap=String(row.capability||"").trim();
-  const attr=String(row.attribute||"").trim();
-  const v=String(row.value||"").toLowerCase().replaceAll('"',"").trim();
-  const compact=v.replace(/[\s_\-]+/g,"");
-
-  if(cap==="cameraEvent" && attr==="event"){
-    if(["person","persondetected","human","humandetected"].includes(compact))return "재실 · person";
-    if(["persondisappear","persondisappeared","personnotdetected","humandisappear","humandisappeared","humannotdetected"].includes(compact))return "퇴실 · personDisappear";
-  }
-  if(cap==="motionSensor" && attr==="motion"){
-    if(compact==="active")return "재실 · motion active";
-    if(compact==="inactive")return "퇴실 · motion inactive";
-  }
-  if(v==="present")return "재실 · Present";
-  if(v==="not present"||v==="not_present"||v==="notpresent")return "퇴실 · Not Present";
-  return "";
+  const present=row.eventKey==="presence_present";
+  const cap=String(row.capability||"").trim().toLowerCase();
+  if(cap==="cameraevent")return present?"재실 · person":"퇴실 · personDisappear";
+  if(cap==="motionsensor")return present?"재실 · motion active":"퇴실 · motion inactive";
+  return present?"재실 · Present":"퇴실 · Not Present";
 }
 
 function parseChartTime(s){
@@ -5143,12 +5446,15 @@ function renderFluctuationChart(target,legend,series,metric,axis,W,zoomed){
   const line=(cls,x1,y1,x2,y2)=>`<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
   const text=(cls,xx,yy,anchor,value)=>`<text class="chart-label ${cls}" x="${xx}" y="${yy}" text-anchor="${anchor}">${esc(value)}</text>`;
   let svg=`<svg class="fluct-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)} 시간 그래프"><defs><clipPath id="${clipId}"><rect ${plotRect}/></clipPath></defs><rect class="chart-plot" ${plotRect}/>`;
-  const values=eventsOnly?[1,0]:Array.from({length:5},(_,i)=>maxV-(maxV-minV)*i/4);
-  const precision=Math.max(0,Math.min(10,1-Math.floor(Math.log10((maxV-minV)/4))));
+  const yGridSteps=8;
+  const yStep=(maxV-minV)/yGridSteps;
+  const values=eventsOnly?[1,0.5,0]:Array.from({length:yGridSteps+1},(_,i)=>maxV-yStep*i);
+  const precision=Math.max(0,Math.min(10,1-Math.floor(Math.log10(yStep))));
   const numberLabel=new Intl.NumberFormat("ko-KR",{maximumFractionDigits:precision});
   for(const value of values){
     const yy=y(value);
     svg+=line("chart-grid",L,yy,R,yy);
+    if(eventsOnly&&value===0.5)continue;
     svg+=text("",L-8,yy+4,"end",eventsOnly?(value===1?"재실":"퇴실"):numberLabel.format(value));
   }
   for(const tick of axis.ticks){
@@ -5207,6 +5513,7 @@ function bindChartTooltip(target,groups,metric){
   const svg=target.querySelector("svg"),tooltip=target.querySelector(".chart-tooltip");
   let shown=null;
   const inspect=event=>{
+    if(chartPan?.moving)return;
     const rect=svg.getBoundingClientRect();
     const x=event.clientX-rect.left,y=event.clientY-rect.top,radius=12;
     let nearest=null,distance=radius**2;
@@ -5255,6 +5562,11 @@ function drawFluctuationCharts(){
 }
 
 function updateChartZoomControls(range){
+  if(!range)stopChartPan();
+  for(const id of ["chartSingle","chartAll"]){
+    const target=$(id);
+    target.classList.toggle("can-pan",Boolean(range&&target.querySelector(".chart-plot")));
+  }
   $("chartResetZoom").disabled=!range;
   const label=$("chartZoomRange");
   label.hidden=!range;
@@ -5267,14 +5579,29 @@ function resetChartZoom(){
   drawFluctuationCharts();
 }
 
+function chartPlotAtPointer(event){
+  const rect=event.currentTarget.querySelector(".chart-plot")?.getBoundingClientRect();
+  if(rect?.width&&event.clientX>=rect.left&&event.clientX<=rect.right&&event.clientY>=rect.top&&event.clientY<=rect.bottom)return rect;
+  return null;
+}
+
+function clampChartStart(base,start,span){
+  return Math.max(base.start,Math.min(base.end-span,Math.round(start)));
+}
+
+function scheduleChartDraw(){
+  if(chartDrawFrame)return;
+  chartDrawFrame=requestAnimationFrame(()=>{
+    chartDrawFrame=0;
+    drawFluctuationCharts();
+  });
+}
+
 function zoomFluctuationChart(event){
   const data=fluctuationData,base=data?.baseAxis;
-  if(!base||!event.deltaY||event.ctrlKey||event.metaKey)return;
-  const plot=event.currentTarget.querySelector(".chart-plot");
-  if(!plot)return;
-  const rect=plot.getBoundingClientRect();
-  if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)return;
-
+  if(chartPan||!base||!event.deltaY||event.ctrlKey||event.metaKey)return;
+  const rect=chartPlotAtPointer(event);
+  if(!rect)return;
   const range=data.zoom||base;
   const currentSpan=range.end-range.start,totalSpan=base.end-base.start;
   const delta=event.deltaY*(event.deltaMode===1?32:event.deltaMode===2?160:1);
@@ -5284,14 +5611,51 @@ function zoomFluctuationChart(event){
 
   event.preventDefault();
   const position=(event.clientX-rect.left)/rect.width;
-  const start=Math.max(base.start,Math.min(base.end-span,Math.round(range.start+position*(currentSpan-span))));
+  const start=clampChartStart(base,range.start+position*(currentSpan-span),span);
   data.zoom=span===totalSpan?null:{start,end:start+span};
-  if(!chartDrawFrame){
-    chartDrawFrame=requestAnimationFrame(()=>{
-      chartDrawFrame=0;
-      drawFluctuationCharts();
-    });
+  scheduleChartDraw();
+}
+
+function startChartPan(event){
+  const data=fluctuationData;
+  if(chartPan||!data?.zoom||!event.isPrimary||event.button!==0)return;
+  const rect=chartPlotAtPointer(event);
+  if(!rect)return;
+  const target=event.currentTarget;
+  event.preventDefault();
+  // Capture on the chart container because redraws replace its SVG.
+  target.setPointerCapture(event.pointerId);
+  const {start,end}=data.zoom;
+  chartPan={target,data,pointerId:event.pointerId,clientX:event.clientX,width:rect.width,start,span:end-start,moving:false};
+}
+
+function moveChartPan(event){
+  const pan=chartPan;
+  if(pan?.pointerId!==event.pointerId)return;
+  if(event.pointerType==="mouse"&&!(event.buttons&1)){
+    stopChartPan(event);
+    return;
   }
+  const dx=event.clientX-pan.clientX;
+  if(!pan.moving){
+    if(Math.abs(dx)<4)return;
+    pan.moving=true;
+    pan.target.classList.add("is-panning");
+    pan.target.querySelector(".chart-tooltip")?.setAttribute("hidden","");
+  }
+  const data=pan.data;
+  const start=clampChartStart(data.baseAxis,pan.start-dx*pan.span/pan.width,pan.span);
+  if(start===data.zoom.start)return;
+  data.zoom={start,end:start+pan.span};
+  scheduleChartDraw();
+}
+
+function stopChartPan(event){
+  const pan=chartPan;
+  if(!pan||(event&&pan.pointerId!==event.pointerId))return;
+  chartPan=null;
+  pan.target.classList.remove("is-panning");
+  if(pan.target.hasPointerCapture(pan.pointerId))pan.target.releasePointerCapture(pan.pointerId);
 }
 
 async function refreshFluctuationCharts(){
@@ -5347,6 +5711,7 @@ async function refreshFluctuationCharts(){
     const useReportRange=eventsOnly&&reportStart!==null&&reportEnd!==null&&reportStart<reportEnd;
     const previous=fluctuationData;
     const preserveZoom=series.length&&previous?.report===report&&(previous.metric===metric||(eventsOnly&&isPresenceMetric(previous.metric)));
+    stopChartPan();
     fluctuationData={
       series,selected:selected?.points.length?[{...selected,name:devLabel}]:[],metric,useReportRange,report,
       first:useReportRange?reportStart:first,last:useReportRange?reportEnd:last,
@@ -5518,8 +5883,11 @@ async function openCameraHistory(){
 function closeCameraHistory(){$('cameraHistoryModal').style.display='none';}
 
 let idleResult=null;
+let idlePrevious=null;
+let idlePreviousError="";
 let idleView="period";
 let idleAnalysisSeq=0;
+const idleSummarySelections=new Map();
 const idleFormFields=["idleMode","idleRangeMode","idleRangeStart","idleRangeEnd","idleDailyStart","idleDailyEnd","idleLastExit","idleFirstEntry"];
 
 function formatIdleDuration(seconds){
@@ -5554,6 +5922,10 @@ function idleFormHint(){
 function clearIdleResults(message){
   idleAnalysisSeq++;
   idleResult=null;
+  idlePrevious=null;
+  idlePreviousError="";
+  if($("idlePreviousDialog").open)$("idlePreviousDialog").close();
+  $("idleSummaryPicker").open=false;
   $("idleResults").hidden=true;
   $("idleDetailBox").open=false;
   $("idleAnalyzeBtn").disabled=!idleReportIsSelected();
@@ -5641,6 +6013,134 @@ function showIdleView(view,day){
   saveDashboardView();
 }
 
+function idlePreviousPeriod(){
+  return `${idleDateText(idlePrevious.start)} ~ ${idleDateText(idlePrevious.end)} KST`;
+}
+
+function idlePreviousCell(row){
+  if(!idlePrevious)return idlePreviousError?"확인 불가":"조회 중…";
+  if(idlePrevious.unavailableReason)return "확인 불가";
+  const record=idlePrevious.byDevice.get(row.deviceId);
+  if(!record)return "—";
+  const pending=record.pendingCount?`<div class="camera-source idle-verdict-pending">확인 필요 ${record.pendingCount}건</div>`:"";
+  const notes=pending+(record.truncated?'<div class="camera-source">조회 상한 도달</div>':"");
+  if(!record.count)return (record.hasPresenceHistory?"0건":"재실 기록 없음")+notes;
+  return `<button class="idle-day-link" type="button" data-idle-previous="${esc(row.deviceId)}"
+    aria-label="${esc(row.device)} 이전 오탐 이력 ${record.count}건">${record.count}건</button>
+    <div class="camera-source">${esc(record.times[0])}</div>${notes}`;
+}
+
+function showIdlePreviousDevice(button){
+  const deviceId=button.dataset.idlePrevious;
+  const record=idlePrevious?.byDevice.get(deviceId);
+  const device=idleResult?.devices.find(row=>row.deviceId===deviceId);
+  if(!record?.times.length||!device)return;
+  $("idlePreviousTitle").textContent=`${device.device} 이전 오탐 ${record.count}건`;
+  $("idlePreviousDetails").textContent=idlePreviousPeriod()+(record.truncated?" · 조회 상한 도달":"");
+  $("idlePreviousTimes").innerHTML=record.times.map(time=>`<li>${esc(time)}</li>`).join("");
+  $("idlePreviousDialog").showModal();
+}
+
+async function loadIdlePrevious(params,sequence,report){
+  try{
+    const result=await getJSON("/api/idle-previous-history?"+params);
+    if(sequence!==idleAnalysisSeq||report!==lastReportResult||!idleReportIsSelected())return;
+    idlePrevious={...result,byDevice:new Map(result.devices.map(row=>[row.deviceId,row]))};
+  }catch(e){
+    if(sequence!==idleAnalysisSeq||report!==lastReportResult||!idleReportIsSelected())return;
+    idlePreviousError=e.message;
+  }
+  renderIdleResults();
+}
+
+function setupIdleSummaryPicker(result){
+  const onlineIds=new Set(result.onlineSensorIds);
+  const selection=idleSummarySelections.get(result.roomId);
+  const devices=result.devices.filter(row=>onlineIds.has(row.deviceId));
+  devices.sort((a,b)=>a.device.localeCompare(b.device,"ko",{numeric:true}));
+  $("idleSummaryPicker").hidden=!devices.length;
+  $("idleSummarySensorOptions").innerHTML=devices.map(row=>
+    `<label><input type="checkbox" value="${esc(row.deviceId)}"${!selection||selection.has(row.deviceId)?" checked":""}>
+      ${esc(row.device)}</label>`
+  ).join("");
+}
+
+function changeIdleSummarySelection(action){
+  const result=idleResult;
+  if(!result)return;
+  const inputs=Array.from($("idleSummarySensorOptions").querySelectorAll("input"));
+  if(action)inputs.forEach(input=>{input.checked=action==="all";});
+  const selected=inputs.filter(input=>input.checked).map(input=>input.value);
+  if(selected.length===inputs.length)idleSummarySelections.delete(result.roomId);
+  else idleSummarySelections.set(result.roomId,new Set(selected));
+
+  const byDay=idleView==="day";
+  const shown=byDay?result.daily.find(day=>day.date===$("idleDay").value):result;
+  if(shown)renderIdleSummary(result,shown,byDay);
+}
+
+function summarizeIdleSelection(result,shown,selectedIds,byDay){
+  if(selectedIds.size===result.onlineSensorIds.length)return shown.onlineSensorSummary;
+  const totals={
+    deviceCount:0,falseDeviceCount:0,presentEvents:0,notPresentEvents:0,
+    episodes:0,truePresentEvents:0,pendingPresentEvents:0,missedPresentEvents:0,entryChecks:0
+  };
+  for(const row of shown.devices){
+    if(!selectedIds.has(row.deviceId))continue;
+    totals.deviceCount++;
+    totals.falseDeviceCount+=Number(row.presentEvents>0);
+    totals.presentEvents+=row.presentEvents;
+    totals.notPresentEvents+=row.notPresentEvents;
+    totals.episodes+=row.episodes;
+    totals.truePresentEvents+=row.truePresentEvents;
+    totals.pendingPresentEvents+=row.pendingPresentEvents;
+    totals.missedPresentEvents+=row.missedPresentEvents;
+    totals.entryChecks+=row.entryChecks;
+  }
+  const denominator=totals.presentEvents+totals.notPresentEvents;
+  totals.falseRatePct=denominator?totals.presentEvents/denominator*100:0;
+  if(!byDay){
+    totals.falseWindowCount=result.daily.filter(day=>
+      day.devices.some(row=>selectedIds.has(row.deviceId)&&row.presentEvents>0)
+    ).length;
+  }
+  return totals;
+}
+
+function idleMissedCount(row){return row.entryChecks?row.missedPresentEvents:"—";}
+function idleOnlineRate(row){return row.deviceCount?row.falseRatePct.toFixed(2)+"%":"—";}
+function idleMissedRule(check){
+  return check?`카메라 입실 전 ${check.entryBeforeSeconds}초~후 ${check.entryAfterSeconds}초 이내 재실 감지가 없으면 미탐`:"";
+}
+
+function renderIdleSummary(result,shown,byDay){
+  const selection=idleSummarySelections.get(result.roomId);
+  const selectedIds=new Set(result.onlineSensorIds.filter(id=>!selection||selection.has(id)));
+  const available=result.onlineSensorIds.length;
+  const selectedCount=selectedIds.size;
+  const summary=summarizeIdleSelection(result,shown,selectedIds,byDay);
+  const evaluated=summary.deviceCount>0;
+  $("idleSummarySelectionCount").textContent=`(${selectedCount}/${available})`;
+  $("idleSummaryScope").textContent=!available?"요약 · 집계 대상 ONLINE 기기 없음":
+    !selectedCount?"요약 · 선택된 기기 없음":
+    selectedCount===available?"요약 · ONLINE 기기 기준":"요약 · 선택한 ONLINE 기기 기준";
+  const cards=[
+    [byDay?"무인시간":"총 무인시간",formatIdleDuration(byDay?shown.seconds:result.idleSeconds)],
+    ["오탐 Present",evaluated?summary.presentEvents:"—"],
+    ["오탐 Episode",evaluated?summary.episodes:"—"],
+    ["오탐 Device",evaluated?`${summary.falseDeviceCount}/${summary.deviceCount}`:"—"],
+    ["오탐율",idleOnlineRate(summary),result.falseRateRule]
+  ];
+  if(!byDay)cards.push(["오탐 구간",evaluated?`${summary.falseWindowCount}/${result.windowCount}`:"—"]);
+  if(result.cameraEntryCheck)cards.push(["정탐 Present",evaluated?summary.truePresentEvents:"—"]);
+  if(summary.pendingPresentEvents)cards.push(["확인 필요 Present",summary.pendingPresentEvents]);
+  if(result.cameraEntryCheck)cards.push(["미탐",idleMissedCount(summary),summary.entryChecks?
+    idleMissedRule(result.cameraEntryCheck):"판정 가능한 카메라 입실 구간 없음"]);
+  $("idleSummary").innerHTML=cards.map(([label,value,title])=>
+    `<div class="sumcard"${title?` title="${esc(title)}"`:""}><div class="k">${esc(label)}</div><div class="v">${esc(value)}</div></div>`
+  ).join("");
+}
+
 function renderIdleResults(){
   if(!idleResult)return;
   const r=idleResult;
@@ -5653,7 +6153,7 @@ function renderIdleResults(){
   const date=$("idleDay").value;
   const day=byDay?r.daily.find(row=>row.date===date):null;
   const shown=byDay?day:r;
-  $("idleSummaryScope").hidden=!shown;
+  $("idleSummaryHead").hidden=!shown;
   $("idleSummary").hidden=!shown;
   $("idleDevicesSection").hidden=!shown;
   $("idleEventsSection").hidden=!shown;
@@ -5668,37 +6168,35 @@ function renderIdleResults(){
   const camera=r.camera?.label||r.cameraVerification?.cameraLabel;
   const cameraInfo=camera?` · 카메라 ${camera}`:"";
   const pending=!byDay&&r.unresolvedCount?` · 확인 필요 ${r.unresolvedCount}일`:"";
-  $("idleHint").textContent=`${byDay?date+" · ":"기간 누적 · "}${idleDateText(start)} ~ ${idleDateText(end)}${cameraInfo}${pending} · ${r.rule}`;
-  $("idleDeviceTitle").textContent=byDay?`${date} Device별 결과`:"Device별 누적 결과";
-  const summary=shown.onlineSensorSummary;
-  $("idleSummaryScope").textContent=summary.deviceCount?"요약 · ONLINE 센서 기준":"요약 · 집계 대상 ONLINE 센서 없음";
-  const onlineRate=stats=>stats.deviceCount?`${stats.falseRatePct.toFixed(2)}%`:"-";
-  const cards=[
-    [byDay?"무인시간":"총 무인시간",formatIdleDuration(byDay?day.seconds:r.idleSeconds)],
-    ["오탐 Present",summary.presentEvents],
-    ["오탐 Episode",summary.episodes],
-    ["오탐 Device",`${summary.falseDeviceCount}/${summary.deviceCount}`],
-    ["오탐율",onlineRate(summary),r.falseRateRule]
-  ];
-  if(!byDay)cards.push(["오탐 구간",`${summary.falseWindowCount}/${r.windowCount}`]);
-  if(r.cameraVerification?.enabled)cards.push(["정탐 Present",summary.truePresentEvents]);
-  $("idleSummary").innerHTML=cards.map(([label,value,title])=>
-    `<div class="sumcard"${title?` title="${esc(title)}"`:""}><div class="k">${esc(label)}</div><div class="v">${esc(value)}</div></div>`
-  ).join("");
+  const entryCheck=r.cameraEntryCheck;
+  const missedRule=idleMissedRule(entryCheck);
+  $("idleHint").textContent=`${byDay?date+" · ":"기간 누적 · "}${idleDateText(start)} ~ ${idleDateText(end)}${cameraInfo}${pending} · ${r.rule}${missedRule?" · "+missedRule:""}`;
+  $("idleDeviceTitle").textContent=byDay?`${date} Device별 결과 · OFFLINE 제외`:"Device별 누적 결과 · OFFLINE 제외";
+  if(idlePrevious){
+    const manual=idlePrevious.manualStart
+      ? ` · 비교용 무인구간 ${idleDateText(idlePrevious.manualStart)} ~ ${idleDateText(idlePrevious.manualEnd)}`:"";
+    const unresolved=idlePrevious.unresolvedCount?` · 무인구간 확인 필요 ${idlePrevious.unresolvedCount}일`:"";
+    const unavailable=idlePrevious.unavailableReason?` · 이전 오탐 이력 확인 불가 · ${idlePrevious.unavailableReason}`:"";
+    $("idlePreviousHint").textContent=`직전 동일기간 ${idlePreviousPeriod()}${manual}${unresolved}${unavailable}`;
+  }else{
+    $("idlePreviousHint").textContent=idlePreviousError?`이전 오탐 이력 확인 불가 · ${idlePreviousError}`:"직전 동일기간의 오탐 이력을 조회하고 있습니다…";
+  }
+  renderIdleSummary(r,shown,byDay);
 
-  const verdictClass=row=>row.presentEvents?"idle-verdict-bad":"idle-verdict-ok";
-  const presentCount=row=>`<b>${row.presentEvents}</b>${r.cameraVerification?.enabled?`<div class="camera-source">정탐 ${row.truePresentEvents}</div>`:""}`;
+  const verdictClass=row=>["오탐","미탐"].includes(row.verdict)?"idle-verdict-bad":row.verdict==="확인 필요"?"idle-verdict-pending":"idle-verdict-ok";
+  const presentCount=row=>`<b>${row.presentEvents}</b>${entryCheck?`<div class="camera-source">정탐 ${row.truePresentEvents}</div>`:""}
+    ${row.pendingPresentEvents?`<div class="camera-source idle-verdict-pending">확인 필요 ${row.pendingPresentEvents}</div>`:""}`;
   if(!byDay){
     $("idleDayRows").innerHTML=idleDayRows(r).map(row=>{
       const dateButton=`<button class="idle-day-link" type="button" data-idle-day="${esc(row.date)}">${esc(row.date)}</button>`;
-      if(row.reason)return `<tr><td>${dateButton}</td><td colspan="7">${esc(row.reason)}</td><td class="idle-verdict-bad">확인 필요</td></tr>`;
+      if(row.reason)return `<tr><td>${dateButton}</td><td colspan="8">${esc(row.reason)}</td><td class="idle-verdict-bad">확인 필요</td></tr>`;
       const evidence=row.cameraLastDetection
         ? `<div class="camera-source">카메라 ${esc(row.cameraLastDetection)} → ${esc(row.cameraFirstDetection)} · ${esc(row.cameraConfidence)}</div>`
         : "";
       const stats=row.onlineSensorSummary;
       return `<tr><td>${dateButton}</td><td>${esc(row.start)} ~ ${esc(row.end)}${evidence}</td>
         <td>${formatIdleDuration(row.seconds)}</td><td>${presentCount(stats)}</td><td>${stats.notPresentEvents}</td>
-        <td>${stats.episodes}</td><td>${stats.falseDeviceCount}</td><td>${onlineRate(stats)}</td>
+        <td>${stats.episodes}</td><td>${stats.falseDeviceCount}</td><td>${idleOnlineRate(stats)}</td><td>${idleMissedCount(stats)}</td>
         <td class="${stats.deviceCount?verdictClass(stats):""}">${stats.deviceCount?esc(stats.verdict):"집계 대상 없음"}</td></tr>`;
     }).join("");
   }
@@ -5707,17 +6205,28 @@ function renderIdleResults(){
     `<tr><td>${esc(row.room)}</td><td>${esc(row.device)}</td><td>${presentCount(row)}</td>
       <td>${row.notPresentEvents}</td><td>${row.episodes}</td><td>${row.falseWindows}</td><td>${row.falseRatePct.toFixed(2)}%</td>
       <td>${esc(row.firstFalse||"-")}</td><td>${esc(row.lastFalse||"-")}</td>
-      <td>${row.maxEpisodeSeconds?formatIdleDuration(row.maxEpisodeSeconds):"-"}</td>
-      <td class="${verdictClass(row)}">${esc(row.verdict)}</td></tr>`
-  ).join("")||'<tr><td colspan="11" style="text-align:center">분석 대상 Device 없음</td></tr>';
+      <td>${row.maxEpisodeSeconds?formatIdleDuration(row.maxEpisodeSeconds):"-"}</td><td>${idleMissedCount(row)}</td>
+      <td class="${verdictClass(row)}">${esc(row.verdict)}</td><td>${idlePreviousCell(row)}</td></tr>`
+  ).join("")||'<tr><td colspan="13" style="text-align:center">분석 대상 Device 없음</td></tr>';
 
-  const events=byDay?r.falseEvents.filter(row=>row.scheduleDate===date):r.falseEvents;
-  $("idleEventCount").textContent=`${events.length}건`;
+  const inView=events=>byDay?events.filter(row=>row.scheduleDate===date):events;
+  const falseEvents=inView(r.falseEvents);
+  const delayed=inView(r.trueEvents.filter(row=>row.cameraReason==="confirmed_occupancy"));
+  const pendingEvents=inView(r.pendingEvents);
+  const missedEvents=inView(r.missedEvents);
+  const events=[...falseEvents,...delayed,...pendingEvents,...missedEvents].sort((a,b)=>b.time.localeCompare(a.time));
+  $("idleEventCount").textContent=[
+    `오탐 ${falseEvents.length}건`,
+    entryCheck?`미탐 ${missedEvents.length}건`:"",
+    delayed.length?`지연 정탐 ${delayed.length}건`:"",
+    pendingEvents.length?`확인 필요 ${pendingEvents.length}건`:""
+  ].filter(Boolean).join(" · ");
   $("idleEventRows").innerHTML=events.map(row=>
-    `<tr><td>${esc(row.scheduleDate)}</td><td>${esc(row.time)}</td><td>${esc(row.device)}</td>
-      <td>${esc(row.capability)}</td><td>${esc(row.attribute)}</td><td>${esc(row.value)}</td>
-      <td class="idle-verdict-bad">오탐</td></tr>`
-  ).join("")||'<tr><td colspan="7" style="text-align:center">오탐 Present 기록 없음</td></tr>';
+    `<tr><td>${esc(row.scheduleDate)}</td><td>${esc(row.time)}${row.verdict==="미탐"?'<div class="camera-source">카메라 입실</div>':""}</td><td>${esc(row.device)}</td>
+      <td>${esc(row.capability||"—")}</td><td>${esc(row.attribute||"—")}</td><td>${esc(row.value||"—")}</td>
+      <td class="${verdictClass(row)}">${esc(row.verdict)}</td>
+      <td>${esc(row.judgmentReason||"—")}${row.cameraTime&&row.verdict!=="미탐"?`<div class="camera-source">${esc(row.cameraTime)}</div>`:""}</td></tr>`
+  ).join("")||'<tr><td colspan="8" style="text-align:center">오탐·미탐 및 지연 감지 기록 없음</td></tr>';
 }
 
 async function analyzeIdle(){
@@ -5743,6 +6252,7 @@ async function analyzeIdle(){
     const result=await getJSON("/api/idle-overview?"+params);
     if(sequence!==idleAnalysisSeq||report!==lastReportResult||!idleReportIsSelected())return;
     idleResult=result;
+    setupIdleSummaryPicker(result);
     const daySelect=$("idleDay");
     const previousDay=daySelect.value;
     const dates=idleDayRows(result);
@@ -5754,6 +6264,7 @@ async function analyzeIdle(){
     $("idleResults").hidden=false;
     renderIdleResults();
     saveDashboardView();
+    void loadIdlePrevious(params,sequence,report);
   }catch(e){
     if(sequence===idleAnalysisSeq)$("idleHint").textContent=e.message;
   }finally{
@@ -6257,15 +6768,38 @@ status();
 
 ["start","limit"].forEach(id=>$(id).addEventListener("change",saveDashboardView));
 idleFormFields.forEach(id=>$(id).addEventListener("change",updateIdleForm));
+$("idleSummarySensorOptions").addEventListener("change",()=>changeIdleSummarySelection());
+$("idleSummarySelectAll").addEventListener("click",()=>changeIdleSummarySelection("all"));
+$("idleSummaryClearSelection").addEventListener("click",()=>changeIdleSummarySelection("clear"));
+const idleSummaryPicker=$("idleSummaryPicker");
+document.addEventListener("click",event=>{
+  if(idleSummaryPicker.open&&!idleSummaryPicker.contains(event.target))idleSummaryPicker.open=false;
+});
+idleSummaryPicker.addEventListener("keydown",event=>{
+  if(event.key==="Escape"&&idleSummaryPicker.open){
+    idleSummaryPicker.open=false;
+    idleSummaryPicker.querySelector("summary").focus();
+  }
+});
 const chartResizeObserver=new ResizeObserver(drawFluctuationCharts);
 ["chartSingle","chartAll"].forEach(id=>{
   const target=$(id);
   chartResizeObserver.observe(target);
   target.addEventListener("wheel",zoomFluctuationChart,{passive:false});
+  target.addEventListener("pointerdown",startChartPan);
+  target.addEventListener("lostpointercapture",stopChartPan);
 });
+window.addEventListener("pointermove",moveChartPan);
+window.addEventListener("pointerup",stopChartPan);
+window.addEventListener("pointercancel",stopChartPan);
+window.addEventListener("blur",()=>stopChartPan());
 $("idleDayRows").addEventListener("click",event=>{
   const button=event.target.closest("button[data-idle-day]");
   if(button)showIdleView("day",button.dataset.idleDay);
+});
+$("idleDeviceRows").addEventListener("click",event=>{
+  const button=event.target.closest("button[data-idle-previous]");
+  if(button)showIdlePreviousDevice(button);
 });
 
 updateTestPeriod();
@@ -6311,7 +6845,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def log_message(self, fmt, *args):
-        sys.stdout.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+        if sys.stdout is not None:
+            sys.stdout.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
 
     def send_bytes(self, code: int, body: bytes, ctype: str):
         self.send_response(code)
@@ -6415,7 +6950,16 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("reportEnd", [""])[0],
                     int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
                     self._idle_options(q),
-                    include_online_summary=True,
+                ))
+
+            if p.path == "/api/idle-previous-history":
+                return self.send_json(STATE.analyze_previous_idle_history(
+                    q.get("location", [""])[0],
+                    q.get("room", [""])[0],
+                    q.get("reportStart", [""])[0],
+                    q.get("reportEnd", [""])[0],
+                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    self._idle_options(q),
                 ))
 
             if p.path == "/api/idle-schedule-analysis":
@@ -6611,7 +7155,7 @@ def main():
     url = f"http://{a.host}:{port}/"
 
     print("=" * 72)
-    print(APP_TITLE, "v" + APP_VERSION)
+    print(APP_TITLE, "V" + APP_VERSION)
     print("URL:", url)
     print("CLI:", STATE.cli or ("DEMO" if a.demo else "찾지 못함"))
     print("오류 로그:", ERROR_LOG)
