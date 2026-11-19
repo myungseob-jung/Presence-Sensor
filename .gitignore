@@ -1,0 +1,29 @@
+# Local SmartThings settings and report data
+/camera_room_map.json
+/report_extra.json
+/report_template.pptx
+/reports/
+/python_path.cmd
+/.env
+/.env.*
+*.log
+
+# Local executables, installers, and backups
+/smartthings.exe
+/smartthings
+/smartthings_program/
+/Backup data/
+*.zip
+*.bak*
+/*.url
+
+# Archived update packages and instructions
+/APPLY_*.bat
+/RESTORE_*.bat
+/README.txt
+/README_*.txt
+
+# Python runtime files
+__pycache__/
+*.py[cod]
+/.venv/

@@ -1,0 +1,6633 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import csv
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+import webbrowser
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse, quote
+from zoneinfo import ZoneInfo
+
+APP_TITLE = "SmartThings 센싱 리포트 대시보드"
+APP_VERSION = "1.6.6-FIX1-ReportExtra-PORTFIX2-MenuLeft-HoverAll-CameraCrossCheck-DateTimeUI-FIX5-CameraTolerance-ChartZoom"
+DEFAULT_LIMIT = 1000
+KST = ZoneInfo("Asia/Seoul")
+MAX_DEVICE_HISTORY = 5000
+SAFE_CLI_PAGE_LIMIT = 1500
+BASE_DIR = Path(__file__).resolve().parent
+APP_SOURCE_HASH = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+ERROR_LOG = BASE_DIR / "dashboard_error.log"
+REPORT_DIR = BASE_DIR / "reports"
+REPORT_EXTRA_FILE = BASE_DIR / "report_extra.json"
+CAMERA_MAP_FILE = BASE_DIR / "camera_room_map.json"
+DEFAULT_CAMERA_TOLERANCE_SECONDS = 60
+MAX_CAMERA_TOLERANCE_SECONDS = 600
+CAMERA_TOLERANCE_FIELDS = ("entryBeforeSeconds", "entryAfterSeconds")
+REPORT_EXTRA_MAX_IMAGES = 8
+REPORT_EXTRA_MAX_DATAURL_CHARS = 12_000_000
+ROOM_REPORT_CACHE_SIZE = 16
+
+
+class DashboardError(RuntimeError):
+    pass
+
+
+def log_error(prefix: str, exc: BaseException) -> None:
+    try:
+        with ERROR_LOG.open("a", encoding="utf-8") as f:
+            f.write("\n" + "=" * 80 + "\n")
+            f.write(datetime.now().isoformat() + " " + prefix + "\n")
+            f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    except Exception:
+        pass
+
+
+def items(obj: Any) -> list[dict[str, Any]]:
+    if isinstance(obj, list):
+        return [x for x in obj if isinstance(x, dict)]
+    if isinstance(obj, dict):
+        for k in ("items", "results", "data"):
+            if isinstance(obj.get(k), list):
+                return [x for x in obj[k] if isinstance(x, dict)]
+        if obj:
+            return [obj]
+    return []
+
+
+def parse_json_loose(text: str) -> Any:
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    candidates = []
+    if "[" in text and "]" in text:
+        candidates.append(text[text.find("["):text.rfind("]") + 1])
+    if "{" in text and "}" in text:
+        candidates.append(text[text.find("{"):text.rfind("}") + 1])
+
+    for c in candidates:
+        try:
+            return json.loads(c)
+        except json.JSONDecodeError:
+            pass
+    raise DashboardError("SmartThings CLI JSON 출력 해석 실패\n" + text[-1600:])
+
+
+def find_cli() -> str | None:
+    candidates = [
+        os.environ.get("SMARTTHINGS_CLI", ""),
+        str(BASE_DIR / "smartthings.exe"),
+        str(BASE_DIR / "smartthings"),
+        r"C:\SmartThings\smartthings.exe",
+        r"C:\SmartThings\smartthings",
+        shutil.which("smartthings.exe") or "",
+        shutil.which("smartthings") or "",
+    ]
+    seen = set()
+    for c in candidates:
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        p = Path(c)
+        if p.exists() and p.is_file():
+            try:
+                if p.stat().st_size == 0:
+                    continue
+            except OSError:
+                pass
+            return str(p)
+    return None
+
+
+def run_cli(cli: str, args: list[str], timeout: int = 600) -> str:
+    try:
+        p = subprocess.run(
+            [cli] + args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=str(BASE_DIR),
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+        )
+    except subprocess.TimeoutExpired as e:
+        raise DashboardError(
+            "SmartThings CLI 응답 시간이 초과되었습니다. "
+            "Samsung 계정 로그인 창이 열려 있다면 로그인을 완료한 뒤 다시 시도하세요."
+        ) from e
+    except OSError as e:
+        raise DashboardError(f"SmartThings CLI 실행 실패: {e}") from e
+
+    if p.returncode != 0:
+        msg = (p.stderr or p.stdout or "SmartThings CLI 오류").strip()
+        raise DashboardError(msg[-2000:])
+    return p.stdout
+
+
+def run_json(cli: str, args: list[str], timeout: int = 600) -> Any:
+    return parse_json_loose(run_cli(cli, args, timeout))
+
+
+def did(d: dict[str, Any]) -> str:
+    return str(d.get("deviceId") or d.get("id") or "")
+
+
+def label(d: dict[str, Any]) -> str:
+    return str(d.get("label") or d.get("name") or did(d) or "(이름 없음)")
+
+
+def rid(r: dict[str, Any]) -> str:
+    return str(r.get("roomId") or r.get("id") or "")
+
+
+def rname(r: dict[str, Any]) -> str:
+    return str(r.get("name") or r.get("label") or "")
+
+
+def lid(x: dict[str, Any]) -> str:
+    return str(x.get("locationId") or x.get("id") or "")
+
+
+def evt_time(e: dict[str, Any]) -> datetime | None:
+    raw = e.get("time") or e.get("timestamp") or e.get("eventTime") or e.get("date")
+    if raw is not None:
+        try:
+            if isinstance(raw, (int, float)):
+                v = float(raw)
+                if v > 10_000_000_000:
+                    v /= 1000.0
+                return datetime.fromtimestamp(v, timezone.utc).astimezone(KST)
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=KST)
+            return dt.astimezone(KST)
+        except Exception:
+            pass
+
+    ep = e.get("epoch")
+    if isinstance(ep, (int, float)):
+        v = float(ep)
+        if v > 10_000_000_000:
+            v /= 1000.0
+        return datetime.fromtimestamp(v, timezone.utc).astimezone(KST)
+    return None
+
+
+def event_key(e: dict[str, Any]) -> str | None:
+    cap = str(e.get("capability") or e.get("capabilityId") or "")
+    attr = str(e.get("attribute") or e.get("attributeName") or "")
+    val = str(e.get("value") or "").strip().lower().replace('"', "")
+
+    if cap == "illuminanceMeasurement" and (not attr or attr == "illuminance"):
+        return "illuminance"
+    if cap == "temperatureMeasurement" and (not attr or attr == "temperature"):
+        return "temperature"
+    if cap == "relativeHumidityMeasurement" and (not attr or attr == "humidity"):
+        return "humidity"
+    if cap == "presenceSensor" and (not attr or attr == "presence"):
+        if val == "present":
+            return "presence_present"
+        if val in ("not present", "not_present", "notpresent"):
+            return "presence_not_present"
+
+    # Camera / Motion Sensor:
+    # active   = Present
+    # inactive = Not Present
+    if cap == "motionSensor" and (not attr or attr == "motion"):
+        if val == "active":
+            return "presence_present"
+        if val == "inactive":
+            return "presence_not_present"
+
+    return None
+
+
+COUNT_KEYS = (
+    "illuminance",
+    "temperature",
+    "humidity",
+    "presence_present",
+    "presence_not_present",
+    "presence_total",
+    "total",
+)
+
+RELEVANT_CAPS = {
+    "illuminanceMeasurement",
+    "temperatureMeasurement",
+    "relativeHumidityMeasurement",
+    "presenceSensor",
+}
+
+
+@dataclass(frozen=True)
+class ReportSnapshot:
+    report: dict[str, Any]
+    raw_rows: list[dict[str, Any]]
+    history: dict[str, list[dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class IdleAnalysisOptions:
+    mode: str
+    start: str = ""
+    end: str = ""
+    daily_start: str = "19:00"
+    daily_end: str = "07:00"
+    day: str = ""
+
+
+class State:
+    def __init__(self, demo: bool = False):
+        self.demo = demo
+        self.cli = None if demo else find_cli()
+        self.version = "DEMO" if demo else ""
+        self.inventory: dict[str, Any] | None = None
+        self.active_report: ReportSnapshot | None = None
+        self.history_cache: dict[tuple, dict[str, Any]] = {}
+        self.comparison_history_cache: dict[tuple, dict[str, Any]] = {}
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.report_generation = 0
+        self.room_report_cache: dict[tuple, ReportSnapshot] = {}
+        self.device_caps_cache: dict[str, set[str]] = {}
+        # Device Health cache. Report event count와 현재 연결상태는 별도 관리.
+        self.device_health_cache: dict[str, dict[str, Any]] = {}
+        self.api_lock = threading.Lock()
+        self.last_api_call_at = 0.0
+        self.lock = threading.RLock()
+
+    def status(self) -> dict[str, Any]:
+        if self.demo:
+            return {
+                "appVersion": APP_VERSION,
+                "demo": True,
+                "cliFound": True,
+                "cliPath": "DEMO",
+                "cliVersion": "DEMO",
+                "inventoryLoaded": self.inventory is not None,
+            }
+
+        if self.cli and not self.version:
+            try:
+                self.version = run_cli(self.cli, ["--version"], 30).strip()
+            except Exception:
+                self.version = "확인 실패"
+
+        size = None
+        if self.cli:
+            try:
+                size = Path(self.cli).stat().st_size
+            except Exception:
+                pass
+
+        return {
+            "appVersion": APP_VERSION,
+            "demo": False,
+            "cliFound": bool(self.cli),
+            "cliPath": self.cli or "",
+            "cliVersion": self.version,
+            "cliSize": size,
+            "inventoryLoaded": self.inventory is not None,
+        }
+
+    def demo_inventory(self) -> dict[str, Any]:
+        demo = {
+            "데모 홈": {
+                "거실": ["거실 FP300", "Smart Plug 거실"],
+                "안방": ["안방 센서"],
+            },
+            "데모 사무실": {
+                "사무실": ["기준 센서", "재실 센서 A", "재실 센서 B", "재실 센서 C",
+                         "재실 센서 D", "재실 센서 E", "재실 센서 F", "재실 센서 G",
+                         "재실 센서 H", "재실 센서 I"],
+                "회의실": ["회의실 Presence"],
+            },
+            "데모 시험실": {
+                "시험실": ["시험 센서 1", "시험 센서 2", "시험 센서 3"],
+            },
+            "데모 공용 공간": {
+                "공용 공간": ["Smart Plug 조명", "Presence A", "Presence B"],
+            },
+            "Office": {
+                "Office": ["Office FP300"],
+            },
+        }
+        locations = []
+        rooms = []
+        devices = []
+        n = 0
+        for li, (loc_name, room_map) in enumerate(demo.items(), start=1):
+            loc_id = f"demo-location-{li:02d}"
+            locations.append({"locationId": loc_id, "name": loc_name})
+            for ri, (room_name, device_names) in enumerate(room_map.items(), start=1):
+                room_id = f"{loc_id}-room-{ri:02d}"
+                rooms.append({
+                    "roomId": room_id,
+                    "name": room_name,
+                    "locationId": loc_id,
+                    "locationName": loc_name,
+                })
+                for nm in device_names:
+                    n += 1
+                    devices.append({
+                        "deviceId": f"demo-device-{n:03d}",
+                        "label": nm,
+                        "roomId": room_id,
+                        "roomName": room_name,
+                        "locationId": loc_id,
+                        "locationName": loc_name,
+                        "type": "MATTER",
+                    })
+
+        for loc in locations:
+            loc["roomCount"] = sum(1 for r in rooms if r["locationId"] == loc["locationId"])
+            loc["deviceCount"] = sum(1 for d in devices if d["locationId"] == loc["locationId"])
+        for room in rooms:
+            room["deviceCount"] = sum(1 for d in devices if d["roomId"] == room["roomId"])
+
+        return {"locations": locations, "rooms": rooms, "devices": devices}
+
+    def logout(self) -> dict[str, Any]:
+        """SmartThings CLI session logout + dashboard session/cache reset."""
+        cli_message = "로그아웃 완료"
+
+        if not self.demo and self.cli:
+            try:
+                out = run_cli(self.cli, ["logout"], 60).strip()
+                if out:
+                    cli_message = out
+            except Exception as e:
+                # CLI가 이미 로그아웃 상태여도 Dashboard local state는 반드시 초기화한다.
+                log_error("explicit logout", e)
+                cli_message = f"CLI 로그아웃 응답: {e}"
+
+        self._clear_session()
+
+        return {
+            "ok": True,
+            "message": cli_message,
+            "appVersion": APP_VERSION,
+        }
+
+    def _clear_session(self) -> None:
+        with self.lock:
+            self.inventory = None
+            self.active_report = None
+            self.report_generation += 1
+            # In-flight lookups hold the old history caches after the session ends.
+            self.history_cache = {}
+            self.comparison_history_cache = {}
+            self.room_report_cache.clear()
+            self.jobs.clear()
+            self.device_caps_cache.clear()
+            self.device_health_cache.clear()
+
+    def load_inventory(self, force_login: bool = False) -> dict[str, Any]:
+        if self.demo:
+            inv = self.demo_inventory()
+            with self.lock:
+                self.inventory = inv
+            return inv
+
+        if not self.cli:
+            raise DashboardError(
+                "SmartThings CLI를 찾지 못했습니다. smartthings.exe를 이 폴더 또는 "
+                r"C:\SmartThings 에 두세요."
+            )
+
+        if force_login:
+            try:
+                run_cli(self.cli, ["logout"], 60)
+            except Exception as e:
+                log_error("logout before fresh login", e)
+            self._clear_session()
+
+        locations_raw = items(run_json(self.cli, ["locations", "-j"], 300))
+        devices_raw = items(run_json(self.cli, ["devices", "-j"], 300))
+
+        location_name = {lid(x): str(x.get("name") or "(이름 없는 장소)") for x in locations_raw}
+
+        rooms: list[dict[str, Any]] = []
+        for loc in locations_raw:
+            locid = lid(loc)
+            if not locid:
+                continue
+            room_items = items(
+                run_json(self.cli, ["locations:rooms", "-l", locid, "-j"], 180)
+            )
+            for room in room_items:
+                rr = dict(room)
+                rr.setdefault("locationId", locid)
+                rr["locationName"] = location_name.get(locid, "")
+                rooms.append(rr)
+
+        room_by_id = {rid(r): r for r in rooms if rid(r)}
+        selected = []
+        for d in devices_raw:
+            room_id = str(d.get("roomId") or "")
+            if room_id not in room_by_id:
+                continue
+            if str(d.get("type") or "").upper() == "HUB":
+                continue
+            rr = room_by_id[room_id]
+            dd = dict(d)
+            dd["roomName"] = rname(rr)
+            dd["locationId"] = str(dd.get("locationId") or rr.get("locationId") or "")
+            dd["locationName"] = location_name.get(dd["locationId"], "")
+            selected.append(dd)
+
+        locations_out = []
+        for loc in locations_raw:
+            locid = lid(loc)
+            if not locid:
+                continue
+            locations_out.append({
+                "locationId": locid,
+                "name": str(loc.get("name") or "(이름 없는 장소)"),
+                "roomCount": sum(1 for r in rooms if str(r.get("locationId") or "") == locid),
+                "deviceCount": sum(1 for d in selected if str(d.get("locationId") or "") == locid),
+            })
+
+        rooms_out = []
+        for r in rooms:
+            room_id = rid(r)
+            if not room_id or not rname(r):
+                continue
+            rooms_out.append({
+                "roomId": room_id,
+                "name": rname(r),
+                "locationId": str(r.get("locationId") or ""),
+                "locationName": str(r.get("locationName") or ""),
+                "deviceCount": sum(1 for d in selected if str(d.get("roomId") or "") == room_id),
+            })
+
+        locations_out.sort(key=lambda x: x["name"].lower())
+        rooms_out.sort(key=lambda x: (x["locationName"].lower(), x["name"].lower()))
+        selected.sort(key=lambda x: (
+            x.get("locationName", "").lower(),
+            x.get("roomName", "").lower(),
+            label(x).lower(),
+        ))
+
+        inv = {"locations": locations_out, "rooms": rooms_out, "devices": selected}
+        with self.lock:
+            if self.inventory is not None and inv != self.inventory:
+                self._clear_session()
+            self.inventory = inv
+        return inv
+
+    def _extract_capabilities(self, obj: dict[str, Any]) -> set[str]:
+        caps: set[str] = set()
+        components = obj.get("components")
+        if isinstance(components, list):
+            for comp in components:
+                if not isinstance(comp, dict):
+                    continue
+                for cap in comp.get("capabilities") or []:
+                    if isinstance(cap, dict):
+                        cid = cap.get("id") or cap.get("capabilityId")
+                    else:
+                        cid = cap
+                    if cid:
+                        caps.add(str(cid))
+        return caps
+
+    def sensor_capabilities(self, d: dict[str, Any]) -> set[str] | None:
+        device_id = did(d)
+        if not device_id:
+            return None
+
+        caps = self._extract_capabilities(d)
+        if caps:
+            return caps & RELEVANT_CAPS
+
+        if device_id in self.device_caps_cache:
+            return self.device_caps_cache[device_id]
+
+        if self.demo:
+            result = set() if "Smart Plug" in label(d) else {"presenceSensor", "illuminanceMeasurement"}
+            self.device_caps_cache[device_id] = result
+            return result
+
+        try:
+            detail_obj = run_json(self.cli, ["devices", device_id, "-j"], 120)
+            detail_list = items(detail_obj)
+            detail = detail_list[0] if detail_list else (detail_obj if isinstance(detail_obj, dict) else {})
+            caps = self._extract_capabilities(detail)
+            result = caps & RELEVANT_CAPS
+            self.device_caps_cache[device_id] = result
+            return result
+        except Exception as e:
+            log_error(f"capability check {label(d)}", e)
+            return None
+
+    def demo_history(self, d: dict[str, Any], start: datetime, end: datetime) -> list[dict[str, Any]]:
+        seed = sum(ord(c) for c in label(d))
+        evs = []
+        h = 0
+        t = start
+        while t < end:
+            base = t + timedelta(minutes=(seed + h * 11) % 45)
+            evs.append({
+                "time": base.astimezone(timezone.utc).isoformat(),
+                "capability": "temperatureMeasurement",
+                "attribute": "temperature",
+                "value": 24 + ((seed + h) % 70) / 10,
+            })
+            if h % 2 == 0:
+                evs.append({
+                    "time": (base + timedelta(minutes=2)).astimezone(timezone.utc).isoformat(),
+                    "capability": "relativeHumidityMeasurement",
+                    "attribute": "humidity",
+                    "value": 40 + ((seed + h) % 15),
+                })
+            for k in range(2 + ((seed + h) % 5)):
+                tt = base + timedelta(minutes=5 + k * 6)
+                if tt < end:
+                    evs.append({
+                        "time": tt.astimezone(timezone.utc).isoformat(),
+                        "capability": "illuminanceMeasurement",
+                        "attribute": "illuminance",
+                        "value": (seed + h * 27 + k * 41) % 700,
+                    })
+            if h % 3 == 0:
+                evs.append({
+                    "time": (base + timedelta(minutes=9)).astimezone(timezone.utc).isoformat(),
+                    "capability": "presenceSensor",
+                    "attribute": "presence",
+                    "value": "present",
+                })
+                evs.append({
+                    "time": (base + timedelta(minutes=39)).astimezone(timezone.utc).isoformat(),
+                    "capability": "presenceSensor",
+                    "attribute": "presence",
+                    "value": "not present",
+                })
+            h += 1
+            t += timedelta(hours=1)
+
+        for e in evs:
+            e.setdefault("deviceId", did(d))
+            e.setdefault("deviceName", label(d))
+            e.setdefault("component", "main")
+        return evs
+
+    def _device_history_range_page(
+        self,
+        device: dict[str, Any],
+        after: datetime,
+        before: datetime,
+        limit: int,
+        max_retries: int = 6,
+    ) -> list[dict[str, Any]]:
+        """정확한 추가 구간만 SmartThings CLI에 요청한다.
+
+        Python 내부 범위는 after <= event < before 이다.
+        SmartThings CLI의 --after가 strict-after이므로 경계 Event 누락을 막기 위해
+        after에서 1ms를 뺀 값을 CLI에 전달하고, 최종 범위는 Python에서 다시 필터한다.
+        """
+        if self.demo:
+            raise RuntimeError("_device_history_range_page is not used in demo mode")
+
+        if before <= after:
+            return []
+
+        device_id = did(device)
+        limit = max(1, min(int(limit), 1500))
+        cli_after = after - timedelta(milliseconds=1)
+
+        for attempt in range(max_retries):
+            with self.api_lock:
+                elapsed = time.time() - self.last_api_call_at
+                min_interval = 0.15
+                if elapsed < min_interval:
+                    time.sleep(min_interval - elapsed)
+
+                try:
+                    obj = run_json(
+                        self.cli,
+                        [
+                            "devices:history",
+                            device_id,
+                            "-A", cli_after.isoformat(),
+                            "-B", before.isoformat(),
+                            "-L", str(limit),
+                            "-j",
+                        ],
+                        240,
+                    )
+                    self.last_api_call_at = time.time()
+                    evs = items(obj)
+
+                    for e in evs:
+                        e.setdefault("deviceId", device_id)
+                        e.setdefault("deviceName", label(device))
+                    return evs
+
+                except DashboardError as e:
+                    self.last_api_call_at = time.time()
+                    text = str(e)
+
+                    is_429 = (
+                        "TooManyRequest" in text
+                        or "Too Many Requests" in text
+                        or "status 429" in text
+                    )
+                    epoch_bug = (
+                        "Cannot read properties of undefined" in text
+                        and "epoch" in text
+                    ) or "reading 'epoch'" in text
+
+                    if epoch_bug:
+                        # 상위 함수에서 기존 -B-only 안전 조회로 fallback.
+                        raise DashboardError("RANGE_AFTER_EPOCH_BUG") from e
+
+                    if not is_429:
+                        raise
+
+                    m = re.search(r"retry in\s+(\d+)\s+millis", text, re.I)
+                    if m:
+                        wait_s = max(1.0, int(m.group(1)) / 1000.0 + 0.8)
+                    else:
+                        wait_s = min(45.0, 4.0 * (attempt + 1))
+
+                    if attempt >= max_retries - 1:
+                        raise DashboardError(
+                            f"{label(device)}: SmartThings API 429가 반복되어 구간 조회를 중단했습니다."
+                        ) from e
+
+                    time.sleep(wait_s)
+
+        return []
+
+    def fetch_device_histories_range(
+        self,
+        devices: list[dict[str, Any]],
+        start: datetime,
+        end: datetime,
+        per_device_limit: int = MAX_DEVICE_HISTORY,
+        progress_cb=None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """start <= time < end 의 정확한 구간만 조회한다.
+
+        - 정상: CLI -A/-B로 누락 구간만 조회
+        - CLI after/epoch 오류 발생 Device: 기존 -B-only 안전 조회로 자동 fallback
+        - Device별 결과 Count/정렬/중복 제거 방식은 기존과 동일
+        """
+        per_device_limit = max(100, min(int(per_device_limit), MAX_DEVICE_HISTORY))
+
+        if end <= start:
+            return {did(d): [] for d in devices}
+
+        if self.demo:
+            result = {}
+            for idx, d in enumerate(devices, start=1):
+                if progress_cb:
+                    progress_cb(
+                        idx - 1, len(devices),
+                        f"{label(d)} 구간 Demo 조회 ({idx}/{len(devices)})",
+                    )
+                result[did(d)] = self._trim_device_events(
+                    self.demo_history(d, start, end),
+                    per_device_limit,
+                )
+            if progress_cb:
+                progress_cb(len(devices), len(devices), "구간 History 조회 완료")
+            return result
+
+        batch_limit = self._choose_fast_batch(len(devices))
+        result: dict[str, list[dict[str, Any]]] = {did(d): [] for d in devices}
+        total_devices = len(devices)
+
+        for index, d in enumerate(devices, start=1):
+            device_id = did(d)
+            collected: list[dict[str, Any]] = []
+            cursor = end
+            fallback = False
+
+            while len(collected) < per_device_limit:
+                remaining = per_device_limit - len(collected)
+                request_limit = min(batch_limit, remaining)
+
+                if progress_cb:
+                    progress_cb(
+                        index - 1,
+                        total_devices,
+                        f"{label(d)} 추가구간 조회 ({index}/{total_devices}) · "
+                        f"{start.strftime('%m/%d %H:%M')} → {end.strftime('%m/%d %H:%M')}",
+                    )
+
+                try:
+                    page = self._device_history_range_page(
+                        d, start, cursor, request_limit
+                    )
+                except DashboardError as e:
+                    if str(e) == "RANGE_AFTER_EPOCH_BUG":
+                        fallback = True
+                        break
+                    raise
+
+                if not page:
+                    break
+
+                valid_times = []
+                in_range = []
+                for e in page:
+                    dt = evt_time(e)
+                    if dt is None:
+                        continue
+                    valid_times.append(dt)
+                    if start <= dt < end:
+                        in_range.append(e)
+
+                collected.extend(in_range)
+                collected = self._trim_device_events(
+                    collected, per_device_limit
+                )
+
+                if not valid_times:
+                    break
+
+                oldest = min(valid_times)
+
+                if oldest <= start:
+                    break
+                if len(page) < request_limit:
+                    break
+
+                next_cursor = oldest - timedelta(milliseconds=1)
+                if next_cursor >= cursor:
+                    break
+                cursor = next_cursor
+
+            if fallback:
+                if progress_cb:
+                    progress_cb(
+                        index - 1,
+                        total_devices,
+                        f"{label(d)} 구간 조회 fallback · 기존 안전 방식",
+                    )
+                safe = self.fetch_device_histories(
+                    [d],
+                    start,
+                    end,
+                    per_device_limit=per_device_limit,
+                    progress_cb=None,
+                )
+                collected = safe.get(device_id, [])
+
+            result[device_id] = self._trim_device_events(
+                collected, per_device_limit
+            )
+
+        if progress_cb:
+            total_events = sum(len(v) for v in result.values())
+            progress_cb(
+                total_devices,
+                total_devices,
+                f"추가구간 History 조회 완료 · {total_events}건",
+            )
+
+        return result
+
+    def _history_range_view(
+        self,
+        data: dict[str, list[dict[str, Any]]],
+        start: datetime,
+        end: datetime,
+        per_device_limit: int,
+    ) -> dict[str, list[dict[str, Any]]]:
+        filtered = self._filter_history_to_range(data, start, end)
+        return {
+            device_id: self._trim_device_events(evs, per_device_limit)
+            for device_id, evs in filtered.items()
+        }
+
+    def _device_history_page(
+        self,
+        device: dict[str, Any],
+        before: datetime,
+        limit: int,
+        max_retries: int = 8,
+    ) -> list[dict[str, Any]]:
+        """
+        Fast history page.
+
+        Important:
+        - Do NOT pass -A/after to SmartThings CLI.
+          The CLI source checks history.items[0].epoch only when params.after is set;
+          omitting -A avoids the observed empty-page epoch bug path.
+        - limit stays <= 1500 (= 300 x 5 API requests), so the CLI does not show
+          the >6 requests warning prompt.
+        """
+        if self.demo:
+            raise RuntimeError("_device_history_page is not used in demo mode")
+
+        device_id = did(device)
+        limit = max(1, min(int(limit), 1500))
+
+        for attempt in range(max_retries):
+            with self.api_lock:
+                # Only pace CLI invocations lightly. Each CLI call already performs
+                # several API page requests internally.
+                elapsed = time.time() - self.last_api_call_at
+                min_interval = 0.15
+                if elapsed < min_interval:
+                    time.sleep(min_interval - elapsed)
+
+                try:
+                    obj = run_json(
+                        self.cli,
+                        [
+                            "devices:history",
+                            device_id,
+                            "-B", before.isoformat(),
+                            "-L", str(limit),
+                            "-j",
+                        ],
+                        240,
+                    )
+                    self.last_api_call_at = time.time()
+                    evs = items(obj)
+
+                    for e in evs:
+                        e.setdefault("deviceId", device_id)
+                        e.setdefault("deviceName", label(device))
+                    return evs
+
+                except DashboardError as e:
+                    self.last_api_call_at = time.time()
+                    text = str(e)
+
+                    is_429 = (
+                        "TooManyRequest" in text
+                        or "Too Many Requests" in text
+                        or "status 429" in text
+                    )
+                    epoch_bug = (
+                        "Cannot read properties of undefined" in text
+                        and "epoch" in text
+                    ) or "reading 'epoch'" in text
+
+                    if epoch_bug:
+                        # With no -A this should normally not happen.
+                        # Retry once with a single API page (300) as a conservative fallback.
+                        if limit > 300:
+                            limit = 300
+                            continue
+                        raise
+
+                    if not is_429:
+                        raise
+
+                    m = re.search(r"retry in\s+(\d+)\s+millis", text, re.I)
+                    if m:
+                        wait_s = max(1.0, int(m.group(1)) / 1000.0 + 0.8)
+                    else:
+                        wait_s = min(60.0, 5.0 * (attempt + 1))
+
+                    if attempt >= max_retries - 1:
+                        raise DashboardError(
+                            f"{label(device)}: SmartThings API 429가 반복되어 조회를 중단했습니다."
+                        ) from e
+
+                    time.sleep(wait_s)
+
+        return []
+
+    @staticmethod
+    def _event_identity(e: dict[str, Any]) -> tuple:
+        return (
+            str(e.get("deviceId") or ""),
+            e.get("epoch"),
+            e.get("hash"),
+            str(e.get("time") or e.get("timestamp") or ""),
+            str(e.get("capability") or e.get("capabilityId") or ""),
+            str(e.get("attribute") or e.get("attributeName") or ""),
+            json.dumps(e.get("value"), ensure_ascii=False, sort_keys=True, default=str),
+        )
+
+    def _trim_device_events(
+        self,
+        events: list[dict[str, Any]],
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        unique = {}
+        for e in events:
+            unique[self._event_identity(e)] = e
+
+        def sort_key(e: dict[str, Any]) -> float:
+            dt = evt_time(e)
+            return dt.timestamp() if dt else 0.0
+
+        return sorted(unique.values(), key=sort_key, reverse=True)[:limit]
+
+    def _choose_fast_batch(self, device_count: int) -> int:
+        """
+        Keep the first pass under ~40 underlying API requests.
+        SmartThings history endpoint returns max 300 items/request.
+
+        Examples:
+          1~8 devices  -> 1500 (5 API requests/CLI call)
+          9~10        -> 1200 (4)
+          11~13       ->  900 (3)
+          14~20       ->  600 (2)
+          >20         ->  300 (1)
+        """
+        n = max(1, int(device_count))
+        requests_per_device = max(1, min(5, 40 // n))
+        return requests_per_device * 300
+
+    def fetch_device_histories(
+        self,
+        devices: list[dict[str, Any]],
+        start: datetime,
+        end: datetime,
+        per_device_limit: int = MAX_DEVICE_HISTORY,
+        progress_cb=None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """
+        Device당 최대 5000건을 지원하는 fast mode.
+
+        Real CLI:
+        - One CLI invocation retrieves up to dynamic batch (300~1500).
+        - Only -B(before) is passed; -A(after) is intentionally omitted.
+        - Python filters events to start <= time < end.
+        - If one page is full and still hasn't reached start, cursor moves backward
+          and another batch is fetched.
+        """
+        per_device_limit = max(100, min(int(per_device_limit), MAX_DEVICE_HISTORY))
+
+        # Demo is generated directly and does not need CLI-style paging.
+        if self.demo:
+            result = {}
+            for idx, d in enumerate(devices, start=1):
+                if progress_cb:
+                    progress_cb(
+                        idx - 1, len(devices),
+                        f"{label(d)} Demo History 조회 중 ({idx}/{len(devices)})",
+                    )
+                result[did(d)] = self._trim_device_events(
+                    self.demo_history(d, start, end),
+                    per_device_limit,
+                )
+            if progress_cb:
+                progress_cb(len(devices), len(devices), "Device History 조회 완료")
+            return result
+
+        batch_limit = self._choose_fast_batch(len(devices))
+        result: dict[str, list[dict[str, Any]]] = {did(d): [] for d in devices}
+
+        total_devices = len(devices)
+
+        for index, d in enumerate(devices, start=1):
+            device_id = did(d)
+            collected: list[dict[str, Any]] = []
+            cursor = end
+            page_no = 0
+
+            while len(collected) < per_device_limit:
+                page_no += 1
+                remaining = per_device_limit - len(collected)
+                request_limit = min(batch_limit, remaining)
+
+                if progress_cb:
+                    progress_cb(
+                        index - 1,
+                        total_devices,
+                        f"{label(d)} 조회 중 ({index}/{total_devices}) · "
+                        f"{len(collected)}/{per_device_limit}건 · "
+                        f"배치 {request_limit}",
+                    )
+
+                page = self._device_history_page(
+                    d,
+                    cursor,
+                    request_limit,
+                )
+
+                if not page:
+                    break
+
+                valid_times = []
+                in_range = []
+
+                for e in page:
+                    dt = evt_time(e)
+                    if dt is None:
+                        continue
+                    valid_times.append(dt)
+                    if start <= dt < end:
+                        in_range.append(e)
+
+                collected.extend(in_range)
+                collected = self._trim_device_events(collected, per_device_limit)
+
+                if not valid_times:
+                    break
+
+                oldest = min(valid_times)
+
+                # Reached requested start boundary.
+                if oldest <= start:
+                    break
+
+                # Short page = no more history available.
+                if len(page) < request_limit:
+                    break
+
+                # Move cursor strictly older to prevent inclusive-boundary duplicates.
+                cursor = oldest - timedelta(milliseconds=1)
+
+            result[device_id] = self._trim_device_events(
+                collected,
+                per_device_limit,
+            )
+
+        if progress_cb:
+            total_events = sum(len(v) for v in result.values())
+            progress_cb(
+                total_devices,
+                total_devices,
+                f"Device History 조회 완료 · {total_events}건 · Fast batch {batch_limit}",
+            )
+
+        return result
+
+    def _select_devices(
+        self,
+        location_id: str,
+        room_id: str,
+    ) -> tuple[list[dict[str, Any]], list[str], str]:
+        if self.inventory is None:
+            self.load_inventory()
+
+        inv = self.inventory or {"locations": [], "rooms": [], "devices": []}
+        locations = inv.get("locations", [])
+        rooms = inv.get("rooms", [])
+        devices = inv.get("devices", [])
+
+        loc = next((x for x in locations if str(x.get("locationId") or "") == location_id), None)
+        if not loc:
+            raise DashboardError("선택한 장소(Location)를 찾지 못했습니다. SmartThings 연결/새로고침을 다시 실행하세요.")
+
+        location_name = str(loc.get("name") or "")
+        location_rooms = [r for r in rooms if str(r.get("locationId") or "") == location_id]
+
+        if room_id == "__ALL__" or not room_id:
+            selected_rooms = location_rooms
+            room_ids = {str(r.get("roomId") or "") for r in selected_rooms}
+            selected_devices = [
+                d for d in devices
+                if str(d.get("locationId") or "") == location_id
+                and str(d.get("roomId") or "") in room_ids
+            ]
+        else:
+            room = next((
+                r for r in location_rooms
+                if str(r.get("roomId") or "") == room_id
+            ), None)
+            if not room:
+                raise DashboardError("선택한 Room을 찾지 못했습니다.")
+            selected_rooms = [room]
+            selected_devices = [
+                d for d in devices
+                if str(d.get("locationId") or "") == location_id
+                and str(d.get("roomId") or "") == room_id
+            ]
+
+        room_names = [str(r.get("name") or "") for r in selected_rooms]
+        return selected_devices, room_names, location_name
+
+    def _merge_history_data(
+        self,
+        base: dict[str, list[dict[str, Any]]],
+        extra: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        merged: dict[str, list[dict[str, Any]]] = {}
+        for device_id in set(base) | set(extra):
+            unique = {}
+            for e in base.get(device_id, []) + extra.get(device_id, []):
+                unique[self._event_identity(e)] = e
+            merged[device_id] = list(unique.values())
+        return merged
+
+    def _filter_history_to_range(
+        self,
+        data: dict[str, list[dict[str, Any]]],
+        start: datetime,
+        end: datetime,
+    ) -> dict[str, list[dict[str, Any]]]:
+        filtered: dict[str, list[dict[str, Any]]] = {}
+        for device_id, evs in data.items():
+            keep = []
+            for e in evs:
+                dt = evt_time(e)
+                if dt is not None and start <= dt < end:
+                    keep.append(e)
+            filtered[device_id] = keep
+        return filtered
+
+    def get_history_with_incremental_cache(
+        self,
+        location_id: str,
+        room_id: str,
+        devices: list[dict[str, Any]],
+        start: datetime,
+        end: datetime,
+        per_device_limit: int,
+        progress_cb=None,
+        *,
+        comparison: bool = False,
+    ) -> tuple[dict[str, list[dict[str, Any]]], str, str]:
+        """조회 범위 차이만 SmartThings에서 추가 조회하는 rolling cache.
+
+        동작:
+        - 동일 범위 / 캐시 내부 축소: API 호출 없이 재집계
+        - 종료시간 증가: cached_end -> new_end 만 조회
+        - 시작시간 과거 확장: new_start -> cached_start 만 조회
+        - 양쪽 확장: 부족한 좌/우 구간만 조회
+        - 시작시간 미래 이동: API 호출 없이 재집계
+        - 종료시간 과거 이동 + 상한 도달 캐시: 정확도 확보를 위해 요청 범위만 exact 조회
+        - 캐시와 완전히 떨어진 범위: 요청 범위만 exact 조회
+        """
+        per_device_limit = max(100, min(int(per_device_limit), MAX_DEVICE_HISTORY))
+        device_ids = tuple(sorted(did(d) for d in devices))
+
+        # start를 key에서 제외하여 시작/종료 변경에도 같은 Room cache를 재사용한다.
+        key = (location_id, room_id, device_ids, per_device_limit)
+
+        with self.lock:
+            cache = self.comparison_history_cache if comparison else self.history_cache
+            cached = cache.get(key)
+
+        if not cached or "start" not in cached or "end" not in cached:
+            data = self.fetch_device_histories(
+                devices,
+                start,
+                end,
+                per_device_limit=per_device_limit,
+                progress_cb=progress_cb,
+            )
+            with self.lock:
+                cache[key] = {
+                    "start": start,
+                    "end": end,
+                    "data": data,
+                }
+            return (
+                self._history_range_view(data, start, end, per_device_limit),
+                "full",
+                f"{start.strftime('%m/%d %H:%M')} → {end.strftime('%m/%d %H:%M')}",
+            )
+
+        cached_start: datetime = cached["start"]
+        cached_end: datetime = cached["end"]
+        cached_data: dict[str, list[dict[str, Any]]] = cached["data"]
+
+        # 캐시와 요청범위가 완전히 분리되어 있으면 요청범위만 exact 조회.
+        if end <= cached_start or start >= cached_end:
+            if progress_cb:
+                progress_cb(
+                    0, 1,
+                    f"비연속 범위 조회 · {start.strftime('%m/%d %H:%M')} → {end.strftime('%m/%d %H:%M')}",
+                )
+            data = self.fetch_device_histories_range(
+                devices,
+                start,
+                end,
+                per_device_limit=per_device_limit,
+                progress_cb=progress_cb,
+            )
+            with self.lock:
+                cache[key] = {
+                    "start": start,
+                    "end": end,
+                    "data": data,
+                }
+            return (
+                self._history_range_view(data, start, end, per_device_limit),
+                "range",
+                f"요청범위만 조회 · {start.strftime('%m/%d %H:%M')} → {end.strftime('%m/%d %H:%M')}",
+            )
+
+        # 종료시간을 과거로 당기면, 최신 N건 캐시가 상한에 도달한 Device는
+        # 요청 종료 이후 Event 때문에 요청범위의 과거 Event가 잘렸을 가능성이 있다.
+        if end < cached_end:
+            cache_hit_limit = any(
+                len(self._filter_history_to_range(
+                    {device_id: evs}, cached_start, cached_end
+                ).get(device_id, [])) >= per_device_limit
+                for device_id, evs in cached_data.items()
+            )
+
+            if cache_hit_limit:
+                if progress_cb:
+                    progress_cb(
+                        0, 1,
+                        f"종료시간 과거 이동 · 요청범위 exact 조회 "
+                        f"{start.strftime('%m/%d %H:%M')} → {end.strftime('%m/%d %H:%M')}",
+                    )
+                data = self.fetch_device_histories_range(
+                    devices,
+                    start,
+                    end,
+                    per_device_limit=per_device_limit,
+                    progress_cb=progress_cb,
+                )
+                with self.lock:
+                    cache[key] = {
+                        "start": start,
+                        "end": end,
+                        "data": data,
+                    }
+                return (
+                    self._history_range_view(data, start, end, per_device_limit),
+                    "range",
+                    "종료시간 과거 이동 · 정확도 확보 요청범위 조회",
+                )
+
+        merged = cached_data
+        new_cache_start = cached_start
+        new_cache_end = cached_end
+        details = []
+
+        # 1) 종료시간이 뒤로 늘어난 경우: 오른쪽 부족 구간만 조회.
+        if end > cached_end:
+            if progress_cb:
+                progress_cb(
+                    0, 1,
+                    f"오른쪽 증분 · {cached_end.strftime('%m/%d %H:%M')} → {end.strftime('%m/%d %H:%M')}",
+                )
+            right = self.fetch_device_histories_range(
+                devices,
+                cached_end,
+                end,
+                per_device_limit=per_device_limit,
+                progress_cb=progress_cb,
+            )
+            merged = self._merge_history_data(merged, right)
+            new_cache_end = end
+            details.append(
+                f"{cached_end.strftime('%m/%d %H:%M')}→{end.strftime('%m/%d %H:%M')}"
+            )
+
+        # 2) 시작시간이 과거로 늘어난 경우:
+        # 현재 확보 Event가 이미 Device 상한이면 더 오래된 Event는 Report 최신 N건에
+        # 들어올 수 없으므로 해당 Device는 왼쪽 조회를 생략한다.
+        if start < cached_start:
+            current_view = self._history_range_view(
+                merged,
+                cached_start,
+                new_cache_end,
+                per_device_limit,
+            )
+            need_left = [
+                d for d in devices
+                if len(current_view.get(did(d), [])) < per_device_limit
+            ]
+
+            if need_left:
+                if progress_cb:
+                    progress_cb(
+                        0, 1,
+                        f"왼쪽 증분 · {start.strftime('%m/%d %H:%M')} → {cached_start.strftime('%m/%d %H:%M')}",
+                    )
+                left = self.fetch_device_histories_range(
+                    need_left,
+                    start,
+                    cached_start,
+                    per_device_limit=per_device_limit,
+                    progress_cb=progress_cb,
+                )
+                merged = self._merge_history_data(merged, left)
+                details.append(
+                    f"{start.strftime('%m/%d %H:%M')}→{cached_start.strftime('%m/%d %H:%M')}"
+                )
+            else:
+                details.append("시작 확장 구간 조회 생략(이미 Device 상한 확보)")
+
+            new_cache_start = start
+
+        # Cache에는 merge된 원본 Event를 유지한다.
+        # Report 반환 시에만 조회범위 필터 + Device 상한을 적용한다.
+        with self.lock:
+            cache[key] = {
+                "start": min(new_cache_start, start),
+                "end": max(new_cache_end, end),
+                "data": merged,
+            }
+
+        # 요청 범위가 기존 캐시 내부이고 추가 조회가 없었던 경우.
+        if not details:
+            if progress_cb:
+                progress_cb(1, 1, "기존 History cache에서 재집계")
+            return (
+                self._history_range_view(
+                    merged, start, end, per_device_limit
+                ),
+                "cache",
+                "요청범위가 기존 cache 내부 · API 호출 없음",
+            )
+
+        return (
+            self._history_range_view(
+                merged, start, end, per_device_limit
+            ),
+            "incremental",
+            "추가구간만 조회 · " + " / ".join(details),
+        )
+
+    def get_device_health_batch(
+        self,
+        devices: list[dict[str, Any]],
+        force: bool = False,
+        max_age_seconds: int = 60,
+    ) -> dict[str, dict[str, Any]]:
+        """SmartThings devices:health로 현재 연결상태를 조회한다.
+
+        ONLINE / UNHEALTHY / OFFLINE을 그대로 사용하며,
+        조회 불가/미지원은 UNKNOWN으로 표시한다.
+        """
+        now = time.time()
+        result: dict[str, dict[str, Any]] = {}
+        need: list[dict[str, Any]] = []
+
+        with self.lock:
+            for d in devices:
+                device_id = did(d)
+                cached = self.device_health_cache.get(device_id)
+                if (
+                    not force
+                    and cached
+                    and now - float(cached.get("_checkedEpoch", 0) or 0) <= max_age_seconds
+                ):
+                    result[device_id] = dict(cached)
+                else:
+                    need.append(d)
+
+        if not need:
+            return result
+
+        if self.demo:
+            checked = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+            for d in need:
+                result[did(d)] = {
+                    "state": "ONLINE",
+                    "lastUpdatedDate": "",
+                    "checkedAt": checked,
+                    "_checkedEpoch": now,
+                    "error": "",
+                }
+        else:
+            def fetch_one(d: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+                device_id = did(d)
+                checked_at = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+                try:
+                    obj = run_json(
+                        self.cli,
+                        ["devices:health", device_id, "-j"],
+                        60,
+                    )
+                    if isinstance(obj, list):
+                        obj = obj[0] if obj and isinstance(obj[0], dict) else {}
+                    if not isinstance(obj, dict):
+                        obj = {}
+
+                    state = str(
+                        obj.get("state")
+                        or obj.get("status")
+                        or obj.get("health")
+                        or "UNKNOWN"
+                    ).strip().upper()
+                    if state not in ("ONLINE", "UNHEALTHY", "OFFLINE"):
+                        state = "UNKNOWN"
+
+                    return device_id, {
+                        "state": state,
+                        "lastUpdatedDate": str(
+                            obj.get("lastUpdatedDate")
+                            or obj.get("lastUpdated")
+                            or ""
+                        ),
+                        "checkedAt": checked_at,
+                        "_checkedEpoch": time.time(),
+                        "error": "",
+                    }
+                except Exception as e:
+                    # Health 오류는 기존 Report 조회를 막지 않는다.
+                    return device_id, {
+                        "state": "UNKNOWN",
+                        "lastUpdatedDate": "",
+                        "checkedAt": checked_at,
+                        "_checkedEpoch": time.time(),
+                        "error": str(e)[-400:],
+                    }
+
+            # Device별 독립 조회. 작은 worker pool로 UI 지연을 최소화.
+            workers = min(4, max(1, len(need)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(fetch_one, d) for d in need]
+                for fut in as_completed(futs):
+                    device_id, health = fut.result()
+                    result[device_id] = health
+
+        with self.lock:
+            for device_id, health in result.items():
+                self.device_health_cache[device_id] = dict(health)
+
+        return result
+
+    def attach_health_to_report(
+        self,
+        report: dict[str, Any],
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Report에 현재 Health만 추가한다. 기존 Count는 변경하지 않는다."""
+        if not self.inventory:
+            return report
+
+        report_ids = {
+            str(x.get("deviceId") or "")
+            for x in report.get("devices", [])
+            if str(x.get("deviceId") or "")
+        }
+        inv_devices = [
+            d for d in self.inventory.get("devices", [])
+            if did(d) in report_ids
+        ]
+
+        health_map = self.get_device_health_batch(
+            inv_devices,
+            force=force,
+            max_age_seconds=60,
+        )
+
+        offline_count = 0
+        unhealthy_count = 0
+        known_count = 0
+
+        for row in report.get("devices", []):
+            device_id = str(row.get("deviceId") or "")
+            h = health_map.get(device_id, {})
+            state = str(h.get("state") or "UNKNOWN").upper()
+            row["healthState"] = state
+            row["healthLastUpdated"] = str(h.get("lastUpdatedDate") or "")
+            row["healthCheckedAt"] = str(h.get("checkedAt") or "")
+            row["offline"] = state == "OFFLINE"
+
+            if state == "OFFLINE":
+                offline_count += 1
+                known_count += 1
+            elif state == "UNHEALTHY":
+                unhealthy_count += 1
+                known_count += 1
+            elif state == "ONLINE":
+                known_count += 1
+
+        report["offlineDeviceCount"] = offline_count
+        report["unhealthyDeviceCount"] = unhealthy_count
+        report["healthKnownDeviceCount"] = known_count
+        report["healthDeviceCount"] = len(report.get("devices", []))
+        report["healthCheckedAt"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+
+        # 현재 Device Health 상태별로 조회기간 Report 합계를 분리한다.
+        # 전체 Total 값은 변경하지 않는다.
+        health_report_counts = {
+            "ONLINE": 0,
+            "OFFLINE": 0,
+            "UNHEALTHY": 0,
+            "UNKNOWN": 0,
+        }
+        for row in report.get("devices", []):
+            state = str(row.get("healthState") or "UNKNOWN").upper()
+            if state not in health_report_counts:
+                state = "UNKNOWN"
+            health_report_counts[state] += int(
+                (row.get("counts") or {}).get("total", 0) or 0
+            )
+
+        report["healthReportCounts"] = health_report_counts
+        report["onlineReportCount"] = int(health_report_counts["ONLINE"])
+        report["offlineReportCount"] = int(health_report_counts["OFFLINE"])
+        report["otherHealthReportCount"] = int(
+            health_report_counts["UNHEALTHY"] + health_report_counts["UNKNOWN"]
+        )
+
+        # 각 센싱 Report 항목도 현재 Device Health 기준으로 Online / Offline 분리.
+        # 기존 조도/온도/습도/재실/Total 집계값 자체는 변경하지 않는다.
+        metric_health_counts = {}
+        for metric in (
+            "illuminance",
+            "temperature",
+            "humidity",
+            "presence_present",
+            "presence_not_present",
+            "presence_total",
+            "total",
+        ):
+            metric_health_counts[metric] = {
+                "ONLINE": 0,
+                "OFFLINE": 0,
+                "UNHEALTHY": 0,
+                "UNKNOWN": 0,
+            }
+
+        for row in report.get("devices", []):
+            state = str(row.get("healthState") or "UNKNOWN").upper()
+            if state not in ("ONLINE", "OFFLINE", "UNHEALTHY", "UNKNOWN"):
+                state = "UNKNOWN"
+            counts = row.get("counts") or {}
+            for metric in metric_health_counts:
+                metric_health_counts[metric][state] += int(
+                    counts.get(metric, 0) or 0
+                )
+
+        report["metricHealthCounts"] = metric_health_counts
+
+        for room in report.get("rooms", []):
+            room_name = str(room.get("room") or "")
+            room_devices = [
+                d for d in report.get("devices", [])
+                if str(d.get("room") or "") == room_name
+            ]
+            room["offlineDeviceCount"] = sum(
+                1 for d in room_devices if d.get("healthState") == "OFFLINE"
+            )
+            room["unhealthyDeviceCount"] = sum(
+                1 for d in room_devices if d.get("healthState") == "UNHEALTHY"
+            )
+
+        return report
+
+    def build_report(
+        self,
+        location_id: str,
+        room_id: str,
+        start_s: str,
+        end_s: str,
+        limit: int,
+        progress_cb=None,
+        *,
+        comparison: bool = False,
+    ) -> ReportSnapshot:
+        devices, room_names, location_name = self._select_devices(location_id, room_id)
+        if not devices:
+            raise DashboardError("선택한 장소/Room에 장치가 없습니다.")
+
+        try:
+            if "T" in start_s:
+                start = datetime.strptime(start_s, "%Y-%m-%dT%H:%M").replace(tzinfo=KST)
+            else:
+                start = datetime.strptime(start_s, "%Y-%m-%d").replace(tzinfo=KST)
+
+            if "T" in end_s:
+                end = datetime.strptime(end_s, "%Y-%m-%dT%H:%M").replace(tzinfo=KST)
+            else:
+                end = datetime.strptime(end_s, "%Y-%m-%d").replace(tzinfo=KST) + timedelta(days=1)
+        except ValueError as e:
+            raise DashboardError("날짜/시간 형식 오류") from e
+
+        if end <= start:
+            raise DashboardError("종료 시각은 시작 시각보다 이후여야 합니다.")
+        if (end - start) > timedelta(days=31):
+            raise DashboardError("한 번에 최대 31일까지 조회할 수 있습니다.")
+
+        # 사용자 기준 Device당 최대 5000건.
+        # 내부 CLI 호출만 -L 100으로 안전하게 분할한다.
+        limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
+        errors: list[str] = []
+
+        if progress_cb:
+            progress_cb(0, 1, "Device History 조회범위 확인 중")
+
+        try:
+            data, query_mode, query_detail = self.get_history_with_incremental_cache(
+                location_id,
+                room_id,
+                devices,
+                start,
+                end,
+                limit,
+                progress_cb=progress_cb,
+                comparison=comparison,
+            )
+        except Exception as e:
+            if isinstance(e, DashboardError) and str(e) == "SUPERSEDED":
+                raise
+            log_error("get_history_with_incremental_cache", e)
+            raise DashboardError(f"Device History 조회 실패: {e}") from e
+
+        raw_rows = []
+        if not comparison:
+            device_meta = {
+                did(d): {
+                    "label": label(d),
+                    "room": str(d.get("roomName") or ""),
+                }
+                for d in devices
+            }
+
+            selected_raw_source = []
+            for d in devices:
+                selected_raw_source.extend(data.get(did(d), []))
+
+            for e in selected_raw_source:
+                device_id = str(e.get("deviceId") or "")
+                meta = device_meta.get(device_id, {})
+                dt = evt_time(e)
+                value = e.get("value")
+
+                if isinstance(value, (dict, list)):
+                    value_text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+                elif value is None:
+                    value_text = ""
+                else:
+                    value_text = str(value)
+
+                raw_rows.append({
+                    "time": dt.strftime("%Y-%m-%d %H:%M:%S") if dt else str(e.get("time") or ""),
+                    "_sort": dt.timestamp() if dt else 0,
+                    "room": meta.get("room", ""),
+                    "deviceId": device_id,
+                    "device": meta.get("label", str(e.get("deviceName") or device_id)),
+                    "component": str(e.get("component") or e.get("componentId") or "main"),
+                    "capability": str(e.get("capability") or e.get("capabilityId") or ""),
+                    "attribute": str(e.get("attribute") or e.get("attributeName") or ""),
+                    "value": value_text,
+                    "unit": str(e.get("unit") or ""),
+                    "aggregate": bool(event_key(e)),
+                })
+
+            # CMD 출력처럼 최신 → 과거
+            raw_rows.sort(
+                key=lambda x: (x["_sort"], x["device"], x["capability"], x["attribute"]),
+                reverse=True,
+            )
+            for row in raw_rows:
+                row.pop("_sort", None)
+
+        if progress_cb:
+            total_raw = sum(len(v) for v in data.values())
+            progress_cb(1, 1, f"Device History {total_raw}건 분류/집계 중")
+
+        roomtot = defaultdict(lambda: defaultdict(int))
+        daily = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+        daily_device = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+        out = []
+
+        for d in devices:
+            evs = data.get(did(d), [])
+            room = str(d.get("roomName") or "")
+            c = defaultdict(int)
+
+            for e in evs:
+                k = event_key(e)
+                if not k:
+                    continue
+
+                c[k] += 1
+                c["total"] += 1
+                roomtot[room][k] += 1
+                roomtot[room]["total"] += 1
+
+                if k.startswith("presence_"):
+                    c["presence_total"] += 1
+                    roomtot[room]["presence_total"] += 1
+
+                dt = evt_time(e)
+                if dt:
+                    ds = dt.strftime("%Y-%m-%d")
+                    daily[ds][room][k] += 1
+                    daily[ds][room]["total"] += 1
+
+                    daily_device[ds][did(d)][k] += 1
+                    daily_device[ds][did(d)]["total"] += 1
+
+                    if k.startswith("presence_"):
+                        daily[ds][room]["presence_total"] += 1
+                        daily_device[ds][did(d)]["presence_total"] += 1
+
+            for k in COUNT_KEYS:
+                c[k] += 0
+
+            out.append({
+                "deviceId": did(d),
+                "label": label(d),
+                "location": location_name,
+                "room": room,
+                "eventFetched": len(evs),
+                "truncated": len(evs) >= limit,
+                "counts": dict(c),
+            })
+
+        rooms = []
+        for room in room_names:
+            for k in COUNT_KEYS:
+                roomtot[room][k] += 0
+            rooms.append({
+                "room": room,
+                "deviceCount": sum(1 for x in out if x["room"] == room),
+                "counts": dict(roomtot[room]),
+            })
+
+        dayrows = []
+        cur = start.date()
+        last = (end - timedelta(microseconds=1)).date()
+        while cur <= last:
+            ds = cur.isoformat()
+            rr = {}
+            for room in room_names:
+                for k in COUNT_KEYS:
+                    daily[ds][room][k] += 0
+                rr[room] = dict(daily[ds][room])
+            dayrows.append({"date": ds, "rooms": rr})
+            cur += timedelta(days=1)  # v1.1 오류 수정
+
+        device_lookup = {
+            did(d): {
+                "deviceId": did(d),
+                "label": label(d),
+                "room": str(d.get("roomName") or ""),
+            }
+            for d in devices
+        }
+
+        device_dayrows = []
+        cur = start.date()
+        last = (end - timedelta(microseconds=1)).date()
+        while cur <= last:
+            ds = cur.isoformat()
+            for device_id, info in device_lookup.items():
+                c = daily_device[ds][device_id]
+                for kk in COUNT_KEYS:
+                    c[kk] += 0
+                device_dayrows.append({
+                    "date": ds,
+                    "deviceId": device_id,
+                    "label": info["label"],
+                    "room": info["room"],
+                    "counts": dict(c),
+                })
+            cur += timedelta(days=1)
+
+        out.sort(key=lambda x: (x["room"], x["label"].lower()))
+        device_dayrows.sort(key=lambda x: (x["date"], x["room"], x["label"].lower()))
+
+        report = {
+            "appVersion": APP_VERSION,
+            "selectedLocationId": location_id,
+            "selectedLocation": location_name,
+            "selectedRoomId": room_id,
+            "roomNames": room_names,
+            "startDate": start_s,
+            "endDate": end_s,
+            "limitPerDevice": limit,
+            "rooms": rooms,
+            "devices": out,
+            "daily": dayrows,
+            "dailyDevices": device_dayrows,
+            "rawEventCount": len(raw_rows),
+            "queryMode": query_mode,
+            "queryDetail": query_detail,
+            "errors": errors,
+            "generatedAt": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+            "warning": "",
+        }
+        # Comparison uses event counts. Health comes from the current report.
+        if not comparison:
+            self.attach_health_to_report(report, force=False)
+        return ReportSnapshot(report, raw_rows, data)
+
+    @staticmethod
+    def _room_report_cache_key(
+        location_id: str,
+        room_id: str,
+        start_s: str,
+        end_s: str,
+        limit: int,
+    ) -> tuple:
+        limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
+        return (location_id, room_id, start_s, end_s, limit)
+
+    def _get_room_report_cache(
+        self,
+        location_id: str,
+        room_id: str,
+        start_s: str,
+        end_s: str,
+        limit: int,
+    ) -> ReportSnapshot | None:
+        key = self._room_report_cache_key(
+            location_id, room_id, start_s, end_s, limit
+        )
+        with self.lock:
+            snapshot = self.room_report_cache.pop(key, None)
+            if snapshot is not None:
+                self.room_report_cache[key] = snapshot
+            return snapshot
+
+    def _put_room_report_cache(
+        self,
+        location_id: str,
+        room_id: str,
+        start_s: str,
+        end_s: str,
+        limit: int,
+        snapshot: ReportSnapshot,
+    ) -> None:
+        key = self._room_report_cache_key(
+            location_id, room_id, start_s, end_s, limit
+        )
+        with self.lock:
+            self.room_report_cache[key] = snapshot
+            if len(self.room_report_cache) > ROOM_REPORT_CACHE_SIZE:
+                del self.room_report_cache[next(iter(self.room_report_cache))]
+
+    def _analysis_history(
+        self,
+        location_id: str,
+        room_id: str,
+        devices: list[dict[str, Any]],
+        start_s: str,
+        end_s: str,
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> dict[str, list[dict[str, Any]]]:
+        with self.lock:
+            snapshot = self._get_room_report_cache(location_id, room_id, start_s, end_s, limit)
+            if snapshot is not None:
+                return snapshot.history
+            key = (location_id, room_id, tuple(sorted(did(d) for d in devices)), limit)
+            cached = self.history_cache.get(key)
+
+        if not cached:
+            raise DashboardError("현재 Room의 조회 History cache가 없습니다. 먼저 리포트 조회를 완료하세요.")
+        if not cached["start"] <= start < end <= cached["end"]:
+            raise DashboardError("현재 cache가 리포트 시작/종료 범위를 모두 포함하지 않습니다. 리포트를 다시 조회하세요.")
+        return self._history_range_view(cached["data"], start, end, limit)
+
+    def start_report_job(
+        self,
+        location_id: str,
+        room_id: str,
+        start_s: str,
+        end_s: str,
+        limit: int,
+    ) -> str:
+        job_id = uuid.uuid4().hex[:12]
+        cache_key = self._room_report_cache_key(location_id, room_id, start_s, end_s, limit)
+
+        with self.lock:
+            cached = self._get_room_report_cache(location_id, room_id, start_s, end_s, limit)
+            self.report_generation += 1
+            generation = self.report_generation
+
+            for old_job in self.jobs.values():
+                if old_job.get("status") in ("queued", "running"):
+                    old_job["superseded"] = True
+                    old_job["message"] = "새 Room 선택으로 이전 조회 중단"
+
+            if cached is not None:
+                self.active_report = cached
+                result = dict(cached.report)
+                result["queryMode"] = "cache"
+                result["queryDetail"] = "동일 Room/조회범위 결과 캐시 즉시 재사용"
+                self.jobs[job_id] = {
+                    "status": "done",
+                    "done": len(result["devices"]),
+                    "total": len(result["devices"]),
+                    "message": "Room 캐시 즉시 표시",
+                    "result": result,
+                    "_reportKey": cache_key,
+                    "error": None,
+                    "generation": generation,
+                    "superseded": False,
+                }
+                return job_id
+
+            self.jobs[job_id] = {
+                "status": "queued",
+                "done": 0,
+                "total": 0,
+                "message": "조회 준비 중",
+                "result": None,
+                "error": None,
+                "generation": generation,
+                "superseded": False,
+            }
+
+        def ensure_current() -> None:
+            with self.lock:
+                if generation != self.report_generation:
+                    raise DashboardError("SUPERSEDED")
+
+        def progress(done: int, total: int, message: str) -> None:
+            with self.lock:
+                ensure_current()
+                self.jobs[job_id].update({
+                    "status": "running",
+                    "done": done,
+                    "total": total,
+                    "message": message,
+                })
+
+        def worker() -> None:
+            try:
+                ensure_current()
+                progress(0, 0, "센서 목록 확인 중")
+
+                snapshot = self.build_report(
+                    location_id,
+                    room_id,
+                    start_s,
+                    end_s,
+                    limit,
+                    progress_cb=progress,
+                )
+
+                with self.lock:
+                    ensure_current()
+                    self._put_room_report_cache(location_id, room_id, start_s, end_s, limit, snapshot)
+                    self.active_report = snapshot
+                    result = snapshot.report
+                    self.jobs[job_id].update({
+                        "status": "done",
+                        "done": len(result["devices"]),
+                        "total": len(result["devices"]),
+                        "message": "완료",
+                        "result": result,
+                        "_reportKey": cache_key,
+                    })
+
+            except Exception as e:
+                if str(e) == "SUPERSEDED":
+                    with self.lock:
+                        job = self.jobs.get(job_id)
+                        if job:
+                            job.update({
+                                "status": "superseded",
+                                "message": "새 Room 조회로 전환됨",
+                                "error": None,
+                            })
+                    return
+
+                log_error("report job", e)
+                with self.lock:
+                    job = self.jobs.get(job_id)
+                    if job:
+                        job.update({
+                            "status": "error",
+                            "message": "오류",
+                            "error": str(e),
+                        })
+
+        threading.Thread(target=worker, daemon=True).start()
+        return job_id
+
+    @staticmethod
+    def _parse_idle_datetime(value: str) -> datetime:
+        try:
+            fmt = "%Y-%m-%dT%H:%M" if "T" in value else "%Y-%m-%d %H:%M:%S"
+            return datetime.strptime(value, fmt).replace(tzinfo=KST)
+        except ValueError as e:
+            raise DashboardError("무인시간 날짜/시간 형식을 확인하세요.") from e
+
+    @staticmethod
+    def _idle_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        keys = ("presentEvents", "truePresentEvents", "notPresentEvents", "episodes")
+        totals = {key: sum(row[key] for row in rows) for key in keys}
+        false = totals["presentEvents"]
+        true = totals["truePresentEvents"]
+        denom = false + totals["notPresentEvents"]
+        return {
+            **totals,
+            "falsePresentEvents": false,
+            "sensorPresentEvents": false + true,
+            "falseRatePct": round(false / denom * 100, 2) if denom else 0.0,
+            "verdict": "오탐" if false else ("정탐" if true else "정상"),
+        }
+
+    def _summarize_idle_windows(
+        self,
+        devices: list[dict[str, Any]],
+        data: dict[str, list[dict[str, Any]]],
+        windows: list[dict[str, Any]],
+        match_person=None,
+    ) -> dict[str, Any]:
+        """Count each window once and derive the cumulative view from the same device counts."""
+        daily = [{
+            **{k: v for k, v in window.items() if k not in ("rawStart", "rawEnd")},
+            "start": window["start"].strftime("%Y-%m-%d %H:%M:%S"),
+            "end": window["end"].strftime("%Y-%m-%d %H:%M:%S"),
+            "devices": [],
+        } for window in windows]
+        device_results = []
+        false_events = []
+        true_events = []
+
+        for device in devices:
+            device_id = did(device)
+            info = {"deviceId": device_id, "device": label(device), "room": str(device.get("roomName") or "")}
+            presence_events = []
+            for event in data.get(device_id, []):
+                kind = event_key(event)
+                if kind in ("presence_present", "presence_not_present"):
+                    dt = evt_time(event)
+                    if dt is not None:
+                        presence_events.append((dt, kind == "presence_present", event))
+            presence_events.sort(key=lambda event: event[0])
+            times = [event[0] for event in presence_events]
+
+            device_days = []
+            for window, day in zip(windows, daily):
+                start = bisect_right(times, window["start"])
+                end = bisect_left(times, window["end"])
+                false_count = true_count = not_present_count = episode_count = 0
+                first_false = last_false = ""
+                episode_start = None
+                max_episode = 0.0
+
+                for dt, present, event in presence_events[start:end]:
+                    if present:
+                        matched, camera_time, delta = match_person(dt) if match_person else (False, None, None)
+                        time_text = dt.strftime("%Y-%m-%d %H:%M:%S")
+                        value = event.get("value")
+                        if isinstance(value, (dict, list)):
+                            value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+                        row = {
+                            **info,
+                            "time": time_text,
+                            "_sort": dt.timestamp(),
+                            "scheduleDate": day["date"],
+                            "scheduleStart": day["start"],
+                            "scheduleEnd": day["end"],
+                            "capability": str(event.get("capability") or event.get("capabilityId") or ""),
+                            "attribute": str(event.get("attribute") or event.get("attributeName") or ""),
+                            "value": "" if value is None else str(value),
+                            "cameraTime": camera_time.strftime("%Y-%m-%d %H:%M:%S") if camera_time else "",
+                            "cameraDeltaSeconds": round(delta, 1) if delta is not None else None,
+                            "verdict": "정탐" if matched else "오탐",
+                        }
+                        if not matched:
+                            false_count += 1
+                            first_false = first_false or time_text
+                            last_false = time_text
+                            false_events.append(row)
+                            if episode_start is None:
+                                episode_start = dt
+                                episode_count += 1
+                            continue
+                        true_count += 1
+                        true_events.append(row)
+                    else:
+                        not_present_count += 1
+
+                    if episode_start is not None:
+                        max_episode = max(max_episode, (dt - episode_start).total_seconds())
+                        episode_start = None
+
+                if episode_start is not None:
+                    max_episode = max(max_episode, (window["end"] - episode_start).total_seconds())
+
+                counts = self._idle_totals([{
+                    "presentEvents": false_count,
+                    "truePresentEvents": true_count,
+                    "notPresentEvents": not_present_count,
+                    "episodes": episode_count,
+                }])
+                row = {
+                    **info, **counts,
+                    "falseWindows": int(false_count > 0),
+                    "firstFalse": first_false,
+                    "lastFalse": last_false,
+                    "maxEpisodeSeconds": round(max_episode, 1),
+                }
+                day["devices"].append(row)
+                device_days.append(row)
+
+            device_results.append({
+                **info, **self._idle_totals(device_days),
+                "falseWindows": sum(row["falseWindows"] for row in device_days),
+                "firstFalse": min((row["firstFalse"] for row in device_days if row["firstFalse"]), default=""),
+                "lastFalse": max((row["lastFalse"] for row in device_days), default=""),
+                "maxEpisodeSeconds": max((row["maxEpisodeSeconds"] for row in device_days), default=0.0),
+            })
+
+        def device_order(row):
+            return (-row["presentEvents"], -int(bool(row["truePresentEvents"])), row["device"].lower())
+
+        device_results.sort(key=device_order)
+        for day in daily:
+            day["devices"].sort(key=device_order)
+            day.update(self._idle_totals(day["devices"]))
+            day["falseDevices"] = sum(row["presentEvents"] > 0 for row in day["devices"])
+
+        for events in (false_events, true_events):
+            events.sort(key=lambda row: row["_sort"], reverse=True)
+            for row in events:
+                del row["_sort"]
+
+        totals = self._idle_totals(device_results)
+        total_seconds = sum(day["seconds"] for day in daily)
+        total_hours = total_seconds / 3600
+        false_windows = sum(day["presentEvents"] > 0 for day in daily)
+        return {
+            **totals,
+            "windowCount": len(daily),
+            "falseWindowCount": false_windows,
+            "falseWindowRatePct": round(false_windows / len(daily) * 100, 2) if daily else 0.0,
+            "idleSeconds": total_seconds,
+            "idleHours": round(total_hours, 2),
+            "episodePerHour": round(totals["episodes"] / total_hours, 4) if total_hours else 0.0,
+            "deviceCount": len(devices),
+            "falseDeviceCount": sum(row["presentEvents"] > 0 for row in device_results),
+            "daily": daily,
+            "devices": device_results,
+            "falseEvents": false_events,
+            "trueEvents": true_events,
+            "falseRateRule": "오탐 Present / (오탐 Present + Not Present) × 100",
+        }
+
+    def _analyze_configured_idle(
+        self,
+        location_id: str,
+        room_id: str,
+        report_start_s: str,
+        report_end_s: str,
+        limit: int,
+        windows: list[dict[str, Any]],
+        history: dict[str, list[dict[str, Any]]] | None,
+    ) -> dict[str, Any]:
+        devices, _, _ = self._select_devices(location_id, room_id)
+        if not devices:
+            raise DashboardError("선택한 Room에 Device가 없습니다.")
+        if history is None:
+            report_start = self._parse_idle_datetime(report_start_s)
+            report_end = self._parse_idle_datetime(report_end_s)
+            limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
+            history = self._analysis_history(
+                location_id, room_id, devices, report_start_s, report_end_s, report_start, report_end, limit
+            )
+
+        camera = self._camera_person_crosscheck(location_id, room_id, devices, history)
+        camera_id = camera["cameraId"]
+        considered = [d for d in devices if did(d) != camera_id]
+        return {
+            **self._summarize_idle_windows(considered, history, windows, camera.get("match")),
+            "locationId": location_id,
+            "roomId": room_id,
+            "reportStart": report_start_s,
+            "reportEnd": report_end_s,
+            "referenceCameraExcluded": bool(camera_id),
+            "cameraVerification": {
+                "enabled": camera["enabled"],
+                "cameraDeviceId": camera_id,
+                "cameraLabel": camera["cameraLabel"],
+                "toleranceSeconds": camera["toleranceSeconds"],
+                "entryBeforeSeconds": camera["entryBeforeSeconds"],
+                "entryAfterSeconds": camera["entryAfterSeconds"],
+                "personEventCount": camera.get("personEventCount", 0),
+            },
+            "rule": (
+                f"카메라 재실 구간 또는 입실 감지 전 {camera['entryBeforeSeconds']}초"
+                f"~후 {camera['entryAfterSeconds']}초 이내는 정탐"
+                if camera["enabled"]
+                else "지정한 무인구간 내 Present / motion active 발생 기준"
+            ),
+        }
+
+    def analyze_idle_false_alarms(
+        self,
+        location_id: str,
+        room_id: str,
+        report_start_s: str,
+        report_end_s: str,
+        limit: int,
+        idle_start_s: str,
+        idle_end_s: str,
+        *,
+        history: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        if not self.inventory:
+            raise DashboardError("먼저 SmartThings에 연결하세요.")
+        report_start = self._parse_idle_datetime(report_start_s)
+        report_end = self._parse_idle_datetime(report_end_s)
+        idle_start = self._parse_idle_datetime(idle_start_s)
+        idle_end = self._parse_idle_datetime(idle_end_s)
+        if report_end <= report_start:
+            raise DashboardError("리포트 종료시각이 올바르지 않습니다.")
+        if idle_end <= idle_start:
+            raise DashboardError("최초 입실 시각은 마지막 퇴실 시각보다 이후여야 합니다.")
+        if idle_start < report_start or idle_end > report_end:
+            raise DashboardError("무인시간은 현재 조회된 리포트 시작/종료 범위 안에 있어야 합니다.")
+        windows = [{
+            "date": idle_start.date().isoformat(),
+            "start": idle_start,
+            "end": idle_end,
+            "seconds": int((idle_end - idle_start).total_seconds()),
+        }]
+        result = self._analyze_configured_idle(
+            location_id, room_id, report_start_s, report_end_s, limit, windows, history
+        )
+        return {**result, "idleStart": idle_start_s, "idleEnd": idle_end_s}
+
+    @staticmethod
+    def _idle_schedule_windows(
+        report_start: datetime,
+        report_end: datetime,
+        start_hm: str,
+        end_hm: str,
+        apply_start_date_s: str = "",
+        apply_end_date_s: str = "",
+        schedule_bounds: tuple[datetime, datetime] | None = None,
+    ) -> list[dict[str, Any]]:
+        """조회기간에 걸치는 일별 무인시간대를 생성한다.
+
+        예: 19:00 -> 07:00
+        - 11/13 19:00 ~ 11/14 07:00
+        - 11/14 19:00 ~ 11/15 07:00
+        ...
+        조회 시작/종료에 걸치는 첫/마지막 구간은 실제 조회범위로 자동 clip 한다.
+        """
+        try:
+            start_t = datetime.strptime(start_hm, "%H:%M").time()
+            end_t = datetime.strptime(end_hm, "%H:%M").time()
+        except ValueError as e:
+            raise DashboardError("무인시간대는 HH:MM 형식이어야 합니다.") from e
+
+        if report_end <= report_start:
+            raise DashboardError("리포트 종료시각이 올바르지 않습니다.")
+
+        windows: list[dict[str, Any]] = []
+
+        # 날짜가 명시되면 해당 기준일 범위만 반복 적용한다.
+        # 날짜가 없으면 이전 버전과 동일하게 전체 조회기간을 기준으로 동작한다.
+        clip_start, clip_end = report_start, report_end
+        if schedule_bounds is not None:
+            clip_start, clip_end = schedule_bounds
+            if not report_start <= clip_start < clip_end <= report_end:
+                raise DashboardError("무인 시작/종료 일시는 현재 리포트 조회 범위 안에 있어야 합니다.")
+            day, last_day = clip_start.date(), clip_end.date()
+        elif apply_start_date_s or apply_end_date_s:
+            try:
+                apply_start_date = datetime.strptime(
+                    apply_start_date_s or report_start.strftime("%Y-%m-%d"),
+                    "%Y-%m-%d",
+                ).date()
+                apply_end_date = datetime.strptime(
+                    apply_end_date_s or report_end.strftime("%Y-%m-%d"),
+                    "%Y-%m-%d",
+                ).date()
+            except ValueError as e:
+                raise DashboardError("일괄 분석 적용 날짜 형식이 올바르지 않습니다.") from e
+
+            if apply_end_date < apply_start_date:
+                raise DashboardError("적용 종료 날짜는 적용 시작 날짜보다 같거나 이후여야 합니다.")
+            if apply_start_date < report_start.date() or apply_end_date > report_end.date():
+                raise DashboardError("일괄 분석 적용 날짜는 현재 리포트 조회 날짜 범위 안에 있어야 합니다.")
+
+            day = apply_start_date
+            last_day = apply_end_date
+        else:
+            # Backward compatibility: previous whole-report behavior.
+            day = report_start.date() - timedelta(days=1)
+            last_day = report_end.date()
+
+        while day <= last_day:
+            raw_start = datetime.combine(day, start_t).replace(tzinfo=KST)
+            if end_t > start_t:
+                raw_end = datetime.combine(day, end_t).replace(tzinfo=KST)
+            else:
+                raw_end = datetime.combine(day + timedelta(days=1), end_t).replace(tzinfo=KST)
+
+            clipped_start = max(raw_start, clip_start)
+            clipped_end = min(raw_end, clip_end)
+
+            if clipped_end > clipped_start:
+                windows.append({
+                    "date": day.isoformat(),
+                    "start": clipped_start,
+                    "end": clipped_end,
+                    "rawStart": clipped_start if schedule_bounds is not None else raw_start,
+                    "rawEnd": clipped_end if schedule_bounds is not None else raw_end,
+                    "seconds": int((clipped_end - clipped_start).total_seconds()),
+                })
+
+            day += timedelta(days=1)
+
+        windows.sort(key=lambda x: x["start"])
+        return windows
+
+    def analyze_idle_schedule(
+        self,
+        location_id: str,
+        room_id: str,
+        report_start_s: str,
+        report_end_s: str,
+        limit: int,
+        schedule_start_hm: str,
+        schedule_end_hm: str,
+        apply_start_date_s: str = "",
+        apply_end_date_s: str = "",
+        schedule_bounds: tuple[datetime, datetime] | None = None,
+        *,
+        history: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        if not self.inventory:
+            raise DashboardError("먼저 SmartThings에 연결하세요.")
+        report_start = self._parse_idle_datetime(report_start_s)
+        report_end = self._parse_idle_datetime(report_end_s)
+        windows = self._idle_schedule_windows(
+            report_start, report_end, schedule_start_hm, schedule_end_hm,
+            apply_start_date_s, apply_end_date_s, schedule_bounds,
+        )
+        if not windows:
+            raise DashboardError("현재 조회기간에 적용 가능한 무인시간대가 없습니다.")
+        result = self._analyze_configured_idle(
+            location_id, room_id, report_start_s, report_end_s, limit, windows, history
+        )
+        return {
+            **result,
+            "scheduleStart": schedule_start_hm,
+            "scheduleEnd": schedule_end_hm,
+            "scheduleDateStart": apply_start_date_s or report_start.date().isoformat(),
+            "scheduleDateEnd": apply_end_date_s or report_end.date().isoformat(),
+            "overnight": schedule_end_hm <= schedule_start_hm,
+        }
+
+    def analyze_idle_camera_auto(
+        self,
+        location_id: str,
+        room_id: str,
+        report_start_s: str,
+        report_end_s: str,
+        limit: int,
+        schedule_start_hm: str,
+        schedule_end_hm: str,
+        apply_start_date_s: str = "",
+        apply_end_date_s: str = "",
+        schedule_bounds: tuple[datetime, datetime] | None = None,
+        *,
+        history: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Room별 SmartThings 카메라 기준으로 날짜별 실제 무인시간을 자동 산출한다.
+
+        1순위(실제 확인된 IP Camera Event)
+        - cameraEvent/event/personDisappear = 마지막 실제 퇴실
+        - 이후 cameraEvent/event/person      = 다음 최초 실제 입실
+
+        2순위/검증
+        - motionSensor/motion/inactive = 퇴실 보조 검증
+        - motionSensor/motion/active   = 입실 보조 검증
+
+        설정한 야간 시간은 카메라 Event를 찾는 탐색 기준으로만 사용하며,
+        기준 카메라는 DUT 오탐 Device 집계에서 제외한다.
+        """
+        ctx = self._camera_cached_context(
+            location_id, room_id, report_start_s, report_end_s, limit, history=history
+        )
+        report_start = ctx["reportStart"]
+        report_end = ctx["reportEnd"]
+        config = ctx["config"]
+        min_gap_min = max(30, min(int(config.get("minGapMinutes") or 120), 720))
+        margin_min = max(60, min(int(config.get("searchMarginMinutes") or 360), 720))
+
+        nominal = self._idle_schedule_windows(
+            report_start,
+            report_end,
+            schedule_start_hm,
+            schedule_end_hm,
+            apply_start_date_s,
+            apply_end_date_s,
+            schedule_bounds,
+        )
+        if not nominal:
+            raise DashboardError("현재 조회기간에 적용 가능한 기준 야간시간대가 없습니다.")
+        analysis_start, analysis_end = schedule_bounds or (report_start, report_end)
+
+        camera_rows = sorted(ctx["cameraRows"], key=lambda x: x["dt"])
+        exits = [x for x in camera_rows if not x["positive"]]
+        entries = [x for x in camera_rows if x["positive"]]
+        if not exits or not entries:
+            raise DashboardError(
+                f"카메라 {ctx['cameraLabel']}의 {ctx['family']} Event에 "
+                "퇴실/입실 전환이 모두 존재하지 않습니다. "
+                "cameraEvent person/personDisappear 또는 motion active/inactive 기록을 확인하세요."
+            )
+
+        # Consecutive exit records before the same entry describe one interval.
+        # Keep the last exit so the period total cannot count it twice.
+        entry_times = [entry["dt"] for entry in entries]
+        pairs_by_entry = {}
+        for exit_event in exits:
+            index = bisect_right(entry_times, exit_event["dt"])
+            if index < len(entries):
+                pairs_by_entry[index] = exit_event
+        pairs = []
+        for index, exit_event in pairs_by_entry.items():
+            entry = entries[index]
+            seconds = (entry["dt"] - exit_event["dt"]).total_seconds()
+            if seconds >= min_gap_min * 60:
+                pairs.append((exit_event, entry, seconds))
+
+        resolved = []
+        unresolved = []
+        used_pairs = set()
+        margin = timedelta(minutes=margin_min)
+
+        motion_rows = [
+            x for x in ctx.get("cameraAllRows", [])
+            if x.get("family") == "motion"
+        ]
+
+        def event_value(row: dict[str, Any]) -> str:
+            e = row.get("event", {})
+            v = e.get("value")
+            if isinstance(v, (dict, list)):
+                return json.dumps(v, ensure_ascii=False, sort_keys=True)
+            return "" if v is None else str(v)
+
+        def motion_near(dt: datetime, positive: bool, seconds: int = 300) -> bool:
+            return any(
+                bool(x["positive"]) == positive
+                and abs((x["dt"] - dt).total_seconds()) <= seconds
+                for x in motion_rows
+            )
+
+        for w in nominal:
+            raw_start = w["rawStart"]
+            raw_end = w["rawEnd"]
+            search_start = max(report_start, raw_start - margin)
+            search_end = min(report_end, raw_end + margin)
+            best = None
+            best_score = None
+
+            for exit_ev, entry_ev, gap_sec in pairs:
+                edt, idt = exit_ev["dt"], entry_ev["dt"]
+                if (edt, idt) in used_pairs:
+                    continue
+                if idt <= search_start or edt >= search_end:
+                    continue
+                overlap_start = max(edt, raw_start)
+                overlap_end = min(idt, raw_end)
+                overlap_sec = max(0.0, (overlap_end - overlap_start).total_seconds())
+                if overlap_sec <= 0:
+                    continue
+                # Prefer the transition that overlaps the expected idle interval the most.
+                score = (overlap_sec, gap_sec)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best = (exit_ev, entry_ev, gap_sec)
+
+            if best is None:
+                unresolved.append({
+                    "date": w["date"],
+                    "reason": f"{min_gap_min}분 이상 퇴실→입실 Camera Event 구간을 찾지 못함",
+                })
+                continue
+
+            exit_ev, entry_ev, gap_sec = best
+            used_pairs.add((exit_ev["dt"], entry_ev["dt"]))
+
+            idle_start = max(exit_ev["dt"], analysis_start)
+            idle_end = min(entry_ev["dt"], analysis_end)
+            if idle_end <= idle_start:
+                unresolved.append({"date": w["date"], "reason": "카메라 무인구간이 조회범위 밖임"})
+                continue
+
+            exit_motion = motion_near(exit_ev["dt"], False)
+            entry_motion = motion_near(entry_ev["dt"], True)
+            if ctx["family"] == "person":
+                if exit_motion and entry_motion:
+                    confidence = "HIGH"
+                elif exit_motion or entry_motion:
+                    confidence = "NORMAL"
+                else:
+                    confidence = "PERSON"
+            elif ctx["family"] == "motion":
+                confidence = "MOTION"
+            else:
+                confidence = "NORMAL"
+
+            resolved.append({
+                "date": w["date"],
+                "start": idle_start,
+                "end": idle_end,
+                "rawStart": idle_start,
+                "rawEnd": idle_end,
+                "seconds": int((idle_end - idle_start).total_seconds()),
+                "cameraLastDetection": exit_ev["dt"].strftime("%Y-%m-%d %H:%M:%S"),
+                "cameraFirstDetection": entry_ev["dt"].strftime("%Y-%m-%d %H:%M:%S"),
+                "cameraExitEvent": event_value(exit_ev),
+                "cameraEntryEvent": event_value(entry_ev),
+                "motionExitVerified": exit_motion,
+                "motionEntryVerified": entry_motion,
+                "cameraConfidence": confidence,
+                "cameraGapSeconds": int(gap_sec),
+            })
+
+        if not resolved:
+            raise DashboardError(
+                "카메라 Event에서 자동 적용 가능한 퇴실→입실 무인시간을 찾지 못했습니다. "
+                "cameraEvent person/personDisappear 기록과 최소 무활동 시간을 확인하세요."
+            )
+        resolved.sort(key=lambda x: x["start"])
+
+        devices = [d for d in ctx["devices"] if did(d) != ctx["cameraId"]]
+        family_labels = {"person": "Person/Human", "presence": "Presence/Occupancy", "motion": "Motion"}
+        return {
+            **self._summarize_idle_windows(devices, ctx["data"], resolved),
+            "locationId": location_id,
+            "roomId": room_id,
+            "reportStart": report_start_s,
+            "reportEnd": report_end_s,
+            "scheduleStart": schedule_start_hm,
+            "scheduleEnd": schedule_end_hm,
+            "mode": "cameraAuto",
+            "camera": {
+                "deviceId": ctx["cameraId"],
+                "label": ctx["cameraLabel"],
+                "family": ctx["family"],
+                "familyLabel": family_labels.get(ctx["family"], ctx["family"]),
+                "minGapMinutes": min_gap_min,
+                "searchMarginMinutes": margin_min,
+            },
+            "unresolvedCount": len(unresolved),
+            "unresolved": unresolved,
+            "referenceCameraExcluded": True,
+            "rule": "카메라 퇴실 → 입실 사이 DUT Present / motion active 발생 기준",
+            "falseRateRule": "Present / (Present + Not Present) × 100",
+        }
+
+    def _add_online_idle_summary(
+        self,
+        result: dict[str, Any],
+        report_args: tuple[str, str, str, str, int],
+    ) -> None:
+        location_id, room_id, start_s, end_s, limit = report_args
+        devices, _, _ = self._select_devices(location_id, room_id)
+        analyzed_ids = {row["deviceId"] for row in result["devices"]}
+        snapshot = self._get_room_report_cache(*report_args)
+        if snapshot is not None:
+            history = snapshot.history
+            states = {row["deviceId"]: row.get("healthState") for row in snapshot.report["devices"]}
+        else:
+            limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
+            history = self._analysis_history(
+                location_id, room_id, devices, start_s, end_s,
+                self._parse_idle_datetime(start_s), self._parse_idle_datetime(end_s), limit,
+            )
+            health = self.get_device_health_batch([d for d in devices if did(d) in analyzed_ids])
+            states = {device_id: row.get("state") for device_id, row in health.items()}
+
+        camera_caps = {"cameraevent", "imagecapture", "videocapture", "videocapture2", "videostream"}
+        online_ids = set()
+        for device in devices:
+            device_id = did(device)
+            if device_id not in analyzed_ids or states.get(device_id) != "ONLINE":
+                continue
+            if camera_caps.intersection(cap.lower() for cap in self._extract_capabilities(device)):
+                continue
+            if any(
+                str(event.get("capability") or event.get("capabilityId") or "").lower() in camera_caps
+                for event in history.get(device_id, [])
+            ):
+                continue
+            online_ids.add(device_id)
+
+        def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
+            selected = [row for row in rows if row["deviceId"] in online_ids]
+            return {
+                **self._idle_totals(selected),
+                "deviceCount": len(selected),
+                "falseDeviceCount": sum(row["presentEvents"] > 0 for row in selected),
+            }
+
+        for day in result["daily"]:
+            day_summary = summarize(day["devices"])
+            day_summary["falseWindowCount"] = int(day_summary["presentEvents"] > 0)
+            day["onlineSensorSummary"] = day_summary
+        summary = summarize(result["devices"])
+        summary["falseWindowCount"] = sum(
+            day["onlineSensorSummary"]["falseWindowCount"] for day in result["daily"]
+        )
+        result["onlineSensorSummary"] = summary
+
+    def analyze_idle_overview(
+        self,
+        location_id: str,
+        room_id: str,
+        report_start_s: str,
+        report_end_s: str,
+        limit: int,
+        options: IdleAnalysisOptions,
+        *,
+        history: dict[str, list[dict[str, Any]]] | None = None,
+        include_online_summary: bool = False,
+    ) -> dict[str, Any]:
+        report_args = (location_id, room_id, report_start_s, report_end_s, limit)
+        if options.mode == "manual":
+            if not options.start or not options.end:
+                raise DashboardError("마지막 실제 퇴실과 최초 실제 입실 시각을 입력하세요.")
+            start, end = options.start, options.end
+            result = self.analyze_idle_false_alarms(*report_args, start, end, history=history)
+        elif options.mode in ("schedule", "camera"):
+            if bool(options.start) != bool(options.end):
+                raise DashboardError("분석 기간의 시작과 종료를 모두 입력하세요.")
+            start = options.start or report_start_s
+            end = options.end or report_end_s
+            analyze = self.analyze_idle_camera_auto if options.mode == "camera" else self.analyze_idle_schedule
+            schedule_args = (*report_args, options.daily_start, options.daily_end)
+            if len(start) == len(end) == 10:
+                # Date selections include both starting dates of the recurring windows.
+                result = analyze(*schedule_args, start, end, history=history)
+            else:
+                bounds = (self._parse_idle_datetime(start), self._parse_idle_datetime(end))
+                result = analyze(*schedule_args, schedule_bounds=bounds, history=history)
+        else:
+            raise DashboardError("무인시간 분석 방식을 확인하세요.")
+
+        scope = "직접 지정" if options.mode == "manual" else "기간 누적"
+        result.update(idleStart=start, idleEnd=end, scope=scope)
+        if include_online_summary:
+            self._add_online_idle_summary(result, report_args)
+        if options.day:
+            day = next((row for row in result["daily"] if row["date"] == options.day), None)
+            if day is None:
+                raise DashboardError("선택한 기준일에 집계된 무인구간이 없습니다.")
+            false_window = bool(day["presentEvents"])
+            return {
+                **result, **day,
+                "scope": "일별 (Day)",
+                "idleStart": day["start"], "idleEnd": day["end"],
+                "idleSeconds": day["seconds"],
+                "idleHours": round(day["seconds"] / 3600, 2),
+                "episodePerHour": round(day["episodes"] * 3600 / day["seconds"], 4) if day["seconds"] else 0.0,
+                "windowCount": 1,
+                "falseWindowCount": int(false_window),
+                "falseWindowRatePct": 100.0 if false_window else 0.0,
+                "falseDeviceCount": day["falseDevices"],
+                "falseEvents": [row for row in result["falseEvents"] if row["scheduleDate"] == options.day],
+                "trueEvents": [row for row in result["trueEvents"] if row["scheduleDate"] == options.day],
+                "daily": [day], "unresolved": [], "unresolvedCount": 0,
+            }
+        return result
+
+    def job_status(self, job_id: str) -> dict[str, Any]:
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if not job:
+                raise DashboardError("조회 작업을 찾지 못했습니다.")
+            result = dict(job)
+            result.pop("_reportKey", None)
+            return result
+
+    def _report_for_export(self, job_id: str) -> ReportSnapshot:
+        with self.lock:
+            if job_id:
+                key = self.jobs.get(job_id, {}).get("_reportKey")
+                snapshot = self._get_room_report_cache(*key) if key else None
+            else:
+                snapshot = self.active_report
+        if snapshot is None:
+            raise DashboardError("리포트 조회 결과를 찾을 수 없습니다. 리포트를 다시 조회하세요.")
+        return snapshot
+
+    def raw_rows_for_device(
+        self,
+        device_id: str = "",
+        mode: str = "all",
+        modes: list[str] | None = None,
+        *,
+        job_id: str = "",
+    ) -> list[dict[str, Any]]:
+        """현재 조회 결과의 Raw Event를 Device/항목별로 서버에서 직접 필터링."""
+        rows = self._report_for_export(job_id).raw_rows
+        if device_id and device_id != "__ALL__":
+            rows = [x for x in rows if str(x.get("deviceId") or "") == device_id]
+
+        selected = [x for x in (modes or []) if x]
+        if not selected:
+            selected = [mode or "all"]
+        if "all" in selected:
+            return [dict(x) for x in rows]
+
+        def category(row: dict[str, Any]) -> str:
+            cap = str(row.get("capability") or "")
+            attr = str(row.get("attribute") or "")
+            val = str(row.get("value") or "").lower().replace('"', "").strip()
+            if cap == "illuminanceMeasurement" and attr == "illuminance":
+                return "illuminance"
+            if cap == "temperatureMeasurement" and attr == "temperature":
+                return "temperature"
+            if cap == "relativeHumidityMeasurement" and attr == "humidity":
+                return "humidity"
+            if cap == "presenceSensor" and attr == "presence":
+                if val == "present": return "presence"
+                if val in ("not present","not_present","notpresent"): return "absence"
+
+            if cap == "motionSensor" and attr == "motion":
+                if val == "active": return "presence"
+                if val == "inactive": return "absence"
+
+            # IP Camera person state:
+            # cameraEvent/event/person          = 재실
+            # cameraEvent/event/personDisappear = 퇴실
+            if cap == "cameraEvent" and attr == "event":
+                compact = re.sub(r"[\s_\-]+", "", val)
+                if compact in ("person", "persondetected", "human", "humandetected"):
+                    return "presence"
+                if compact in (
+                    "persondisappear", "persondisappeared", "personnotdetected",
+                    "humandisappear", "humandisappeared", "humannotdetected",
+                ):
+                    return "absence"
+
+            return "other"
+
+        selected_set = set(selected)
+        result = []
+        for row in rows:
+            cat = category(row)
+            if "aggregate" in selected_set and bool(row.get("aggregate")):
+                result.append(dict(row)); continue
+            if "other" in selected_set and cat == "other":
+                result.append(dict(row)); continue
+            if cat in selected_set:
+                result.append(dict(row))
+        return result
+
+    @staticmethod
+    def _reduction_pct(previous: int | float, current: int | float) -> float | None:
+        previous = float(previous or 0)
+        current = float(current or 0)
+        if previous == 0:
+            if current == 0:
+                return 0.0
+            return None
+        return round((previous - current) / previous * 100.0, 1)
+
+    @staticmethod
+    def _sum_report_counts(report: dict[str, Any]) -> dict[str, int]:
+        keys = [
+            "illuminance",
+            "temperature",
+            "humidity",
+            "presence_present",
+            "presence_not_present",
+            "presence_total",
+            "total",
+        ]
+        out = {k: 0 for k in keys}
+        for d in report.get("devices", []):
+            c = d.get("counts", {})
+            for k in keys:
+                out[k] += int(c.get(k, 0) or 0)
+        return out
+
+    def _report_payload(
+        self,
+        location_id: str,
+        room_id: str,
+        start_s: str,
+        end_s: str,
+        limit: int,
+        idle_start_s: str,
+        idle_end_s: str,
+        *,
+        idle_options: IdleAnalysisOptions | None = None,
+    ) -> dict[str, Any]:
+        """내부 보고용 PPT 데이터 구성.
+
+        비교 기준:
+        - 현재 조회기간과 길이가 같은 직전 동일기간
+
+        오탐 분석:
+        - 마지막 실제 퇴실 ~ 최초 실제 입실 무인시간
+        - Present / motion active를 오탐 후보로 집계
+        """
+        def parse_local(value: str) -> datetime:
+            try:
+                return datetime.strptime(value, "%Y-%m-%dT%H:%M").replace(tzinfo=KST)
+            except ValueError as e:
+                raise DashboardError("HTML 리포트 날짜/시간 형식 오류") from e
+
+        start_dt = parse_local(start_s)
+        end_dt = parse_local(end_s)
+        if end_dt <= start_dt:
+            raise DashboardError("종료 일시는 시작 일시보다 이후여야 합니다.")
+
+        if idle_options is None and (not idle_start_s or not idle_end_s):
+            raise DashboardError(
+                "Report HTML에는 오탐 분석이 필수입니다. "
+                "마지막 실제 퇴실 / 최초 실제 입실 시간을 먼저 입력하세요."
+            )
+
+        snapshot = self._get_room_report_cache(location_id, room_id, start_s, end_s, limit)
+        if snapshot is None:
+            snapshot = self.build_report(location_id, room_id, start_s, end_s, limit)
+        current = {
+            **snapshot.report,
+            "devices": [dict(row) for row in snapshot.report["devices"]],
+            "rooms": [dict(row) for row in snapshot.report["rooms"]],
+        }
+
+        # Report HTML 발행 시점의 Health는 최신 상태로 강제 갱신.
+        # 기존 Report Count 값은 변경하지 않는다.
+        self.attach_health_to_report(current, force=True)
+
+        report_args = (location_id, room_id, start_s, end_s, limit)
+        if idle_options is None:
+            idle = self.analyze_idle_false_alarms(
+                *report_args, idle_start_s, idle_end_s, history=snapshot.history
+            )
+        else:
+            idle = self.analyze_idle_overview(*report_args, idle_options, history=snapshot.history)
+
+        duration = end_dt - start_dt
+        previous_end = start_dt
+        previous_start = start_dt - duration
+        prev_start_s = previous_start.strftime("%Y-%m-%dT%H:%M")
+        prev_end_s = previous_end.strftime("%Y-%m-%dT%H:%M")
+
+        previous_snapshot = self._get_room_report_cache(location_id, room_id, prev_start_s, prev_end_s, limit)
+        if previous_snapshot is None:
+            previous_snapshot = self.build_report(
+                location_id, room_id, prev_start_s, prev_end_s, limit, comparison=True
+            )
+        previous = previous_snapshot.report
+
+        cur_sum = self._sum_report_counts(current)
+        prev_sum = self._sum_report_counts(previous)
+
+        # Report HTML 전체 Report 감소율 Rating:
+        # 현재 Health가 ONLINE인 Device만 고정 대상으로 삼아
+        # 동일 Device의 현재기간 vs 직전 동일기간 Total을 비교한다.
+        current_online_ids = {
+            str(d.get("deviceId") or "")
+            for d in current.get("devices", [])
+            if str(d.get("healthState") or "").upper() == "ONLINE"
+        }
+        previous_by_id_for_rating = {
+            str(d.get("deviceId") or ""): d
+            for d in previous.get("devices", [])
+        }
+
+        online_rating_current_total = 0
+        online_rating_previous_total = 0
+        for d in current.get("devices", []):
+            device_id = str(d.get("deviceId") or "")
+            if device_id not in current_online_ids:
+                continue
+            online_rating_current_total += int(
+                (d.get("counts") or {}).get("total", 0) or 0
+            )
+            online_rating_previous_total += int(
+                (
+                    previous_by_id_for_rating
+                    .get(device_id, {})
+                    .get("counts", {})
+                    .get("total", 0)
+                ) or 0
+            )
+
+        online_rating_reduction_pct = self._reduction_pct(
+            online_rating_previous_total,
+            online_rating_current_total,
+        )
+
+        capability_rows = []
+        cap_defs = [
+            ("Total Report", "total"),
+            ("조도", "illuminance"),
+            ("온도", "temperature"),
+            ("습도", "humidity"),
+            ("Present", "presence_present"),
+            ("Not Present", "presence_not_present"),
+        ]
+        metric_health = current.get("metricHealthCounts", {})
+        for label_text, key in cap_defs:
+            cur = cur_sum[key]
+            prev = prev_sum[key]
+            hs = metric_health.get(key, {})
+            is_total_row = key == "total"
+            capability_rows.append({
+                "item": label_text,
+                "current": cur,
+                "previous": (
+                    online_rating_previous_total
+                    if is_total_row else prev
+                ),
+                "previousAll": prev,
+                "delta": (
+                    online_rating_current_total - online_rating_previous_total
+                    if is_total_row else cur - prev
+                ),
+                "reductionPct": (
+                    online_rating_reduction_pct
+                    if is_total_row else self._reduction_pct(prev, cur)
+                ),
+                "online": int(hs.get("ONLINE", 0) or 0),
+                "offline": int(hs.get("OFFLINE", 0) or 0),
+                "other": int(hs.get("UNHEALTHY", 0) or 0) + int(hs.get("UNKNOWN", 0) or 0),
+            })
+
+        prev_by_id = {
+            str(d.get("deviceId") or ""): d
+            for d in previous.get("devices", [])
+        }
+        false_by_id = {
+            str(d.get("deviceId") or ""): d
+            for d in idle.get("devices", [])
+        }
+
+        device_rows = []
+        for d in current.get("devices", []):
+            did_ = str(d.get("deviceId") or "")
+            cur_c = d.get("counts", {})
+            pd = prev_by_id.get(did_, {})
+            prev_c = pd.get("counts", {})
+            fd = false_by_id.get(did_, {})
+
+            cur_total = int(cur_c.get("total", 0) or 0)
+            prev_total = int(prev_c.get("total", 0) or 0)
+
+            device_rows.append({
+                "deviceId": did_,
+                "room": d.get("room", ""),
+                "device": d.get("label", ""),
+                "currentTotal": cur_total,
+                "previousTotal": prev_total,
+                "reductionPct": self._reduction_pct(prev_total, cur_total),
+                "illuminance": int(cur_c.get("illuminance", 0) or 0),
+                "temperature": int(cur_c.get("temperature", 0) or 0),
+                "humidity": int(cur_c.get("humidity", 0) or 0),
+                "present": int(cur_c.get("presence_present", 0) or 0),
+                "notPresent": int(cur_c.get("presence_not_present", 0) or 0),
+                "falsePresent": int(fd.get("presentEvents", 0) or 0),
+                "falseEpisodes": int(fd.get("episodes", 0) or 0),
+                "falseVerdict": fd.get("verdict", "정상"),
+                "healthState": str(d.get("healthState") or "UNKNOWN"),
+                "healthLastUpdated": str(d.get("healthLastUpdated") or ""),
+                "offline": bool(d.get("offline", False)),
+            })
+
+        # Most reduced / increased device, for summary.
+        valid_reduction = [
+            x for x in device_rows
+            if isinstance(x.get("reductionPct"), (int, float))
+        ]
+        most_reduced = (
+            max(valid_reduction, key=lambda x: x["reductionPct"])
+            if valid_reduction else None
+        )
+        most_increased = (
+            min(valid_reduction, key=lambda x: x["reductionPct"])
+            if valid_reduction else None
+        )
+
+        false_present = int(idle.get("presentEvents", 0) or 0)
+        present_total = int(cur_sum.get("presence_present", 0) or 0)
+        false_share = (
+            round(false_present / present_total * 100.0, 1)
+            if present_total > 0 else 0.0
+        )
+
+        payload = {
+            "meta": {
+                "title": "SmartThings 센싱 리포트",
+                "subtitle": "오탐 / Report Count 내부 분석",
+                "generatedAt": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+                "generatedDate": datetime.now(KST).strftime("%Y-%m-%d"),
+                "location": current.get("selectedLocation", ""),
+                "room": (
+                    current.get("devices", [{}])[0].get("room", "")
+                    if current.get("devices") else ""
+                ),
+                "deviceCount": len(current.get("devices", [])),
+                "currentStart": start_s,
+                "currentEnd": end_s,
+                "previousStart": prev_start_s,
+                "previousEnd": prev_end_s,
+                "comparisonRule": "직전 동일기간 비교",
+                "limitPerDevice": int(limit),
+            },
+            "summary": {
+                "currentTotal": int(cur_sum["total"]),
+                "previousTotal": int(prev_sum["total"]),
+                "reductionPct": online_rating_reduction_pct,
+                "ratingOnlineCurrentTotal": int(online_rating_current_total),
+                "ratingOnlinePreviousTotal": int(online_rating_previous_total),
+                "falsePresent": false_present,
+                "falseEpisodes": int(idle.get("episodes", 0) or 0),
+                "falseDevices": int(idle.get("falseDeviceCount", 0) or 0),
+                "deviceCount": int(idle.get("deviceCount", 0) or 0),
+                "falseSharePct": false_share,
+                "offlineDevices": int(current.get("offlineDeviceCount", 0) or 0),
+                "unhealthyDevices": int(current.get("unhealthyDeviceCount", 0) or 0),
+                "healthDeviceCount": len(current.get("devices", [])),
+                "healthCheckedAt": str(current.get("healthCheckedAt") or ""),
+                "onlineReportCount": int(current.get("onlineReportCount", 0) or 0),
+                "offlineReportCount": int(current.get("offlineReportCount", 0) or 0),
+                "otherHealthReportCount": int(current.get("otherHealthReportCount", 0) or 0),
+                "metricHealthCounts": current.get("metricHealthCounts", {}),
+                "mostReduced": most_reduced,
+                "mostIncreased": most_increased,
+            },
+            "capabilities": capability_rows,
+            "devices": device_rows,
+            "idle": idle,
+        }
+        return payload
+
+    @staticmethod
+    def _html_escape(value: Any) -> str:
+        return html.escape("" if value is None else str(value), quote=True)
+
+    @staticmethod
+    def _html_pct(value: Any) -> str:
+        if value is None:
+            return "N/A"
+        try:
+            return f"{float(value):.1f}%"
+        except Exception:
+            return "N/A"
+
+    @staticmethod
+    def _html_duration(seconds: Any) -> str:
+        try:
+            sec = max(0, int(round(float(seconds or 0))))
+        except Exception:
+            sec = 0
+        if sec <= 0:
+            return "-"
+        days, rem = divmod(sec, 86400)
+        hours, rem = divmod(rem, 3600)
+        minutes, seconds = divmod(rem, 60)
+        if days:
+            return f"{days}일 {hours}시간 {minutes}분"
+        if hours:
+            return f"{hours}시간 {minutes}분"
+        if minutes:
+            return f"{minutes}분 {seconds}초"
+        return f"{seconds}초"
+
+    @staticmethod
+    def _sanitize_report_extra_html(value: str) -> str:
+        """Local report editor HTML sanitizer.
+
+        표/문단/inline style/SVG 등 보고서 작성에 필요한 markup은 유지하고,
+        실행 가능한 script/event handler만 제거한다.
+        """
+        s = str(value or "")
+        s = re.sub(r"(?is)<script\b[^>]*>.*?</script\s*>", "", s)
+        s = re.sub(r"(?is)<iframe\b[^>]*>.*?</iframe\s*>", "", s)
+        s = re.sub(r"(?is)<object\b[^>]*>.*?</object\s*>", "", s)
+        s = re.sub(
+            r"""(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+            "",
+            s,
+        )
+        s = re.sub(r"(?i)javascript\s*:", "", s)
+        return s
+
+    def load_report_extra(self) -> dict[str, Any]:
+        default = {
+            "enabled": False,
+            "title": "추가 자료",
+            "html": "",
+            "images": [],
+            "updatedAt": "",
+        }
+        try:
+            if not REPORT_EXTRA_FILE.exists():
+                return default
+            obj = json.loads(REPORT_EXTRA_FILE.read_text(encoding="utf-8"))
+            if not isinstance(obj, dict):
+                return default
+        except Exception:
+            return default
+
+        out = dict(default)
+        out["enabled"] = bool(obj.get("enabled", False))
+        out["title"] = str(obj.get("title") or "추가 자료")[:200]
+        out["html"] = self._sanitize_report_extra_html(
+            str(obj.get("html") or "")
+        )[:500_000]
+        out["updatedAt"] = str(obj.get("updatedAt") or "")
+
+        images = []
+        for x in obj.get("images", []) if isinstance(obj.get("images"), list) else []:
+            if not isinstance(x, dict):
+                continue
+            data_url = str(x.get("dataUrl") or "")
+            if (
+                not re.match(
+                    r"^data:image/(?:png|jpeg|jpg|webp|gif);base64,",
+                    data_url,
+                    re.I,
+                )
+                or len(data_url) > REPORT_EXTRA_MAX_DATAURL_CHARS
+            ):
+                continue
+            images.append({
+                "name": str(x.get("name") or "image")[:200],
+                "caption": str(x.get("caption") or "")[:500],
+                "dataUrl": data_url,
+            })
+            if len(images) >= REPORT_EXTRA_MAX_IMAGES:
+                break
+        out["images"] = images
+        return out
+
+    def save_report_extra(self, data: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise DashboardError("추가자료 저장 형식이 올바르지 않습니다.")
+
+        clean = {
+            "enabled": bool(data.get("enabled", False)),
+            "title": str(data.get("title") or "추가 자료")[:200],
+            "html": self._sanitize_report_extra_html(
+                str(data.get("html") or "")
+            )[:500_000],
+            "images": [],
+            "updatedAt": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+        images = data.get("images", [])
+        if not isinstance(images, list):
+            images = []
+        for x in images[:REPORT_EXTRA_MAX_IMAGES]:
+            if not isinstance(x, dict):
+                continue
+            data_url = str(x.get("dataUrl") or "")
+            if not re.match(
+                r"^data:image/(?:png|jpeg|jpg|webp|gif);base64,",
+                data_url,
+                re.I,
+            ):
+                continue
+            if len(data_url) > REPORT_EXTRA_MAX_DATAURL_CHARS:
+                raise DashboardError(
+                    "추가자료 이미지가 너무 큽니다. 이미지 1장당 약 8MB 이하로 사용하세요."
+                )
+            clean["images"].append({
+                "name": str(x.get("name") or "image")[:200],
+                "caption": str(x.get("caption") or "")[:500],
+                "dataUrl": data_url,
+            })
+
+        REPORT_EXTRA_FILE.write_text(
+            json.dumps(clean, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return clean
+
+    @staticmethod
+    def _camera_map_key(location_id: str, room_id: str) -> str:
+        return f"{location_id}|{room_id}"
+
+    def load_camera_map(self) -> dict[str, Any]:
+        default = {"version": 1, "rooms": {}}
+        try:
+            if not CAMERA_MAP_FILE.exists():
+                return default
+            obj = json.loads(CAMERA_MAP_FILE.read_text(encoding="utf-8"))
+            if not isinstance(obj, dict):
+                return default
+            rooms = obj.get("rooms")
+            if not isinstance(rooms, dict):
+                rooms = {}
+            return {"version": 1, "rooms": rooms}
+        except Exception:
+            return default
+
+    def _camera_room_config(self, location_id: str, room_id: str) -> dict[str, Any]:
+        with self.lock:
+            saved = self.load_camera_map()["rooms"].get(self._camera_map_key(location_id, room_id))
+        return saved if isinstance(saved, dict) else {}
+
+    @staticmethod
+    def _camera_entry_tolerances(config: dict[str, Any]) -> dict[str, int]:
+        tolerances = {}
+        for field in CAMERA_TOLERANCE_FIELDS:
+            seconds = config.get(field)
+            tolerances[field] = (
+                seconds if type(seconds) is int and 0 <= seconds <= MAX_CAMERA_TOLERANCE_SECONDS
+                else DEFAULT_CAMERA_TOLERANCE_SECONDS
+            )
+        return tolerances
+
+    def get_camera_config(self, location_id: str, room_id: str) -> dict[str, Any]:
+        if not self.inventory:
+            raise DashboardError("먼저 SmartThings에 연결하세요.")
+        devices, room_names, location_name = self._select_devices(location_id, room_id)
+        if room_id in ("", "__ALL__"):
+            raise DashboardError("카메라 연동은 개별 Room을 선택한 상태에서 설정하세요.")
+
+        saved = self._camera_room_config(location_id, room_id)
+
+        device_rows = []
+        for d in devices:
+            device_rows.append({
+                "deviceId": did(d),
+                "label": label(d),
+                "room": str(d.get("roomName") or (room_names[0] if room_names else "")),
+                "type": str(d.get("type") or ""),
+            })
+        device_rows.sort(key=lambda x: x["label"].lower())
+
+        return {
+            "locationId": location_id,
+            "locationName": location_name,
+            "roomId": room_id,
+            "roomName": room_names[0] if room_names else "",
+            "devices": device_rows,
+            "config": {
+                "cameraDeviceId": str(saved.get("cameraDeviceId") or ""),
+                "eventMode": str(saved.get("eventMode") or "auto"),
+                "minGapMinutes": max(30, min(int(saved.get("minGapMinutes") or 120), 720)),
+                "searchMarginMinutes": max(60, min(int(saved.get("searchMarginMinutes") or 360), 720)),
+                **self._camera_entry_tolerances(saved),
+                "updatedAt": str(saved.get("updatedAt") or ""),
+            },
+        }
+
+    def save_camera_config(self, data: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, dict):
+            raise DashboardError("카메라 연동 설정 형식이 올바르지 않습니다.")
+        location_id = str(data.get("locationId") or "")
+        room_id = str(data.get("roomId") or "")
+        camera_id = str(data.get("cameraDeviceId") or "")
+        mode = str(data.get("eventMode") or "auto").lower()
+        if mode not in ("auto", "person", "presence", "motion"):
+            mode = "auto"
+        try:
+            min_gap = max(30, min(int(data.get("minGapMinutes") or 120), 720))
+        except Exception:
+            min_gap = 120
+        try:
+            margin = max(60, min(int(data.get("searchMarginMinutes") or 360), 720))
+        except Exception:
+            margin = 360
+
+        devices, _, _ = self._select_devices(location_id, room_id)
+        valid_ids = {did(d) for d in devices}
+        if camera_id and camera_id not in valid_ids:
+            raise DashboardError("선택한 카메라가 현재 Room의 Device가 아닙니다.")
+
+        with self.lock:
+            cfg_all = self.load_camera_map()
+            rooms = cfg_all["rooms"]
+            key = self._camera_map_key(location_id, room_id)
+            if camera_id:
+                saved = rooms.get(key)
+                tolerances = self._camera_entry_tolerances(saved if isinstance(saved, dict) else {})
+                for field, previous in tolerances.items():
+                    seconds = data.get(field, previous)
+                    if type(seconds) is not int or not 0 <= seconds <= MAX_CAMERA_TOLERANCE_SECONDS:
+                        raise DashboardError(f"입실 전후 허용 시간은 각각 0~{MAX_CAMERA_TOLERANCE_SECONDS}초의 정수로 입력하세요.")
+                    tolerances[field] = seconds
+                rooms[key] = {
+                    "locationId": location_id,
+                    "roomId": room_id,
+                    "cameraDeviceId": camera_id,
+                    "eventMode": mode,
+                    "minGapMinutes": min_gap,
+                    "searchMarginMinutes": margin,
+                    **tolerances,
+                    "updatedAt": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            else:
+                rooms.pop(key, None)
+
+            CAMERA_MAP_FILE.write_text(
+                json.dumps(cfg_all, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        return self.get_camera_config(location_id, room_id)
+
+    def _camera_person_crosscheck(
+        self,
+        location_id: str,
+        room_id: str,
+        devices: list[dict[str, Any]],
+        data: dict[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Match sensor detections against camera entries and completed occupancy periods."""
+        config = self._camera_room_config(location_id, room_id)
+        camera_id = str(config.get("cameraDeviceId") or "")
+        tolerances = self._camera_entry_tolerances(config)
+        before = tolerances["entryBeforeSeconds"]
+        after = tolerances["entryAfterSeconds"]
+        verification = {**tolerances, "toleranceSeconds": before if before == after else None}
+        if not camera_id:
+            return {
+                "enabled": False,
+                "cameraId": "",
+                "cameraLabel": "",
+                **verification,
+                "personTimes": [],
+                "rawEventCount": 0,
+            }
+
+        camera = next((d for d in devices if did(d) == camera_id), None)
+        if camera is None:
+            raise DashboardError(
+                "연동된 카메라 Device가 현재 Room에 없습니다. "
+                "[카메라 연동 설정]에서 다시 연동하거나 연동 해제하세요."
+            )
+
+        camera_events = list(data.get(camera_id, []))
+        if not camera_events:
+            raise DashboardError(
+                f"연동 카메라 {label(camera)}의 조회기간 History가 없습니다. "
+                "리포트 조회 후 다시 분석하세요."
+            )
+
+        transitions: list[tuple[datetime, bool]] = []
+        for e in camera_events:
+            state = self._camera_event_class(e, strict_person=True)
+            if state is not None:
+                dt = evt_time(e)
+                if dt is not None:
+                    transitions.append((dt, state[1]))
+
+        transitions.sort(key=lambda event: event[0])
+        person_times: list[datetime] = []
+        occupied_periods: list[tuple[datetime, datetime]] = []
+        entry = None
+        for dt, present in transitions:
+            if present:
+                person_times.append(dt)
+                if entry is None:
+                    entry = dt
+            elif entry is not None:
+                if entry < dt:
+                    occupied_periods.append((entry, dt))
+                entry = None
+        occupied_starts = [start for start, _ in occupied_periods]
+
+        def match(dt: datetime) -> tuple[bool, datetime | None, float | None]:
+            index = bisect_left(person_times, dt)
+            nearby_entries = (
+                pt for pt in person_times[max(0, index - 1):index + 1]
+                if -before <= (dt - pt).total_seconds() <= after
+            )
+            nearest = min(nearby_entries, key=lambda pt: abs(pt - dt), default=None)
+            if nearest is not None:
+                return True, nearest, abs((dt - nearest).total_seconds())
+
+            index = bisect_right(occupied_starts, dt) - 1
+            if index >= 0:
+                start, end = occupied_periods[index]
+                if dt < end:
+                    return True, start, (dt - start).total_seconds()
+            return False, None, None
+
+        return {
+            "enabled": True,
+            "cameraId": camera_id,
+            "cameraLabel": label(camera),
+            **verification,
+            "personTimes": person_times,
+            "rawEventCount": len(camera_events),
+            "personEventCount": len(person_times),
+            "match": match,
+        }
+
+    @staticmethod
+    def _camera_event_class(e: dict[str, Any], *, strict_person: bool = False) -> tuple[str, bool] | None:
+        """SmartThings camera raw Event를 occupancy 의미로 정규화한다.
+
+        실제 확인된 IP Camera Event:
+        - cameraEvent / event / person          -> 사람 감지(입실/재실)
+        - cameraEvent / event / personDisappear -> 사람 사라짐(퇴실)
+        - motionSensor / motion / active        -> 움직임 감지
+        - motionSensor / motion / inactive      -> 움직임 해제
+
+        cameraEvent의 person/personDisappear를 1순위로 사용하고,
+        motionSensor는 자동 무인시간 판정의 보조 검증 및 fallback으로 사용한다.
+        """
+        cap = str(e.get("capability") or e.get("capabilityId") or "").strip().lower()
+        attr = str(e.get("attribute") or e.get("attributeName") or "").strip().lower()
+        raw = e.get("value")
+        if isinstance(raw, (dict, list)):
+            val = json.dumps(raw, ensure_ascii=False).strip().lower()
+        else:
+            val = str(raw or "").strip().strip('"').lower()
+
+        # Compare a compact token too, because SmartThings values can be camelCase.
+        compact = re.sub(r"[\s_\-]+", "", val)
+
+        # Exact event set observed from the SmartThings IP camera.
+        if cap == "cameraevent" and attr == "event":
+            if compact in ("person", "persondetected", "human", "humandetected"):
+                return "person", True
+            if compact in (
+                "persondisappear", "persondisappeared", "personnotdetected",
+                "humandisappear", "humandisappeared", "humannotdetected",
+            ):
+                return "person", False
+
+        if strict_person:
+            return None
+
+        if cap == "motionsensor" and attr == "motion":
+            if compact == "active":
+                return "motion", True
+            if compact == "inactive":
+                return "motion", False
+
+        # Generic fallback for other SmartThings cameras.
+        normalized = re.sub(r"[_-]+", " ", val)
+        text = f"{cap} {attr}"
+        pos = {
+            "active", "present", "detected", "occupied", "true", "1", "on",
+            "person detected", "human detected", "person", "human",
+        }
+        neg = {
+            "inactive", "not present", "not detected", "unoccupied", "false", "0", "off",
+            "person not detected", "human not detected", "person disappear",
+            "person disappeared", "human disappear", "human disappeared",
+            "clear", "none",
+        }
+
+        positive = None
+        if normalized in pos:
+            positive = True
+        elif normalized in neg:
+            positive = False
+        elif ("disappear" in normalized or "not detected" in normalized):
+            positive = False
+        elif ("person" in normalized or "human" in normalized) and "not" not in normalized and "no " not in normalized:
+            positive = True
+        elif "detect" in normalized and "not" not in normalized and "no " not in normalized:
+            positive = True
+
+        if positive is None:
+            return None
+
+        if "person" in text or "human" in text or cap == "cameraevent":
+            return "person", positive
+        if "occup" in text or cap == "presencesensor" or attr == "presence":
+            return "presence", positive
+        if cap == "motionsensor" or attr == "motion" or "motion" in text:
+            return "motion", positive
+        return None
+
+
+    def _camera_activity_events(
+        self,
+        events: list[dict[str, Any]],
+        mode: str,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        buckets: dict[str, list[dict[str, Any]]] = {"person": [], "presence": [], "motion": []}
+        for e in events:
+            cls = self._camera_event_class(e)
+            if not cls:
+                continue
+            family, positive = cls
+            dt = evt_time(e)
+            if dt is None:
+                continue
+            buckets[family].append({
+                "dt": dt,
+                "positive": bool(positive),
+                "event": e,
+                "family": family,
+            })
+
+        for rows in buckets.values():
+            rows.sort(key=lambda x: x["dt"])
+
+        mode = str(mode or "auto").lower()
+        if mode not in buckets and mode != "auto":
+            mode = "auto"
+
+        if mode == "auto":
+            # Prefer a family that actually has both EXIT(false) and ENTRY(true) transitions.
+            # cameraEvent personDisappear/person is the primary source, then presence, then motion.
+            family = "motion"
+            selected = False
+            for candidate in ("person", "presence", "motion"):
+                has_exit = any(not x["positive"] for x in buckets[candidate])
+                has_entry = any(x["positive"] for x in buckets[candidate])
+                if has_exit and has_entry:
+                    family = candidate
+                    selected = True
+                    break
+            if not selected:
+                for candidate in ("person", "presence", "motion"):
+                    if buckets[candidate]:
+                        family = candidate
+                        break
+        else:
+            family = mode
+
+        return family, list(buckets.get(family, []))
+
+
+    def _camera_cached_context(
+        self,
+        location_id: str,
+        room_id: str,
+        report_start_s: str,
+        report_end_s: str,
+        limit: int,
+        *,
+        history: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        if not self.inventory:
+            raise DashboardError("먼저 SmartThings에 연결하세요.")
+
+        def parse_local(value: str) -> datetime:
+            try:
+                if "T" in value:
+                    return datetime.strptime(value, "%Y-%m-%dT%H:%M").replace(tzinfo=KST)
+                return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=KST)
+            except ValueError as e:
+                raise DashboardError("리포트 날짜/시간 형식 오류") from e
+
+        report_start = parse_local(report_start_s)
+        report_end = parse_local(report_end_s)
+        devices, room_names, location_name = self._select_devices(location_id, room_id)
+        if room_id in ("", "__ALL__"):
+            raise DashboardError("카메라 기준 분석은 개별 Room에서 사용하세요.")
+        if not devices:
+            raise DashboardError("선택한 Room에 Device가 없습니다.")
+
+        saved = self._camera_room_config(location_id, room_id)
+        if not str(saved.get("cameraDeviceId") or ""):
+            raise DashboardError("현재 Room에 기준 카메라가 설정되지 않았습니다. [카메라 연동 설정]을 먼저 실행하세요.")
+        camera_id = str(saved.get("cameraDeviceId") or "")
+        camera = next((d for d in devices if did(d) == camera_id), None)
+        if camera is None:
+            raise DashboardError("설정된 카메라 Device를 현재 Room에서 찾지 못했습니다. 카메라 연동을 다시 설정하세요.")
+
+        limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
+        data = history if history is not None else self._analysis_history(
+            location_id, room_id, devices, report_start_s, report_end_s, report_start, report_end, limit
+        )
+
+        camera_events = data.get(camera_id, [])
+        family, camera_rows = self._camera_activity_events(
+            camera_events,
+            str(saved.get("eventMode") or "auto"),
+        )
+        camera_all_rows = []
+        for e in camera_events:
+            cls = self._camera_event_class(e)
+            if not cls:
+                continue
+            row_family, positive = cls
+            dt = evt_time(e)
+            if dt is None:
+                continue
+            camera_all_rows.append({
+                "dt": dt,
+                "positive": bool(positive),
+                "event": e,
+                "family": row_family,
+            })
+        camera_all_rows.sort(key=lambda x: x["dt"])
+        return {
+            "locationId": location_id,
+            "locationName": location_name,
+            "roomId": room_id,
+            "roomName": room_names[0] if room_names else "",
+            "reportStart": report_start,
+            "reportEnd": report_end,
+            "limit": limit,
+            "devices": devices,
+            "data": data,
+            "camera": camera,
+            "cameraId": camera_id,
+            "cameraLabel": label(camera),
+            "family": family,
+            "cameraRows": camera_rows,
+            "cameraAllRows": camera_all_rows,
+            "config": saved,
+        }
+
+    def camera_events_for_room(
+        self,
+        location_id: str,
+        room_id: str,
+        report_start_s: str,
+        report_end_s: str,
+        limit: int,
+    ) -> dict[str, Any]:
+        ctx = self._camera_cached_context(
+            location_id, room_id, report_start_s, report_end_s, limit
+        )
+        family_label = {"person": "Person/Human", "presence": "Presence/Occupancy", "motion": "Motion"}.get(ctx["family"], ctx["family"])
+        mode = str(ctx.get("config", {}).get("eventMode") or "auto").lower()
+        source_rows = ctx.get("cameraAllRows", []) if mode == "auto" else ctx["cameraRows"]
+
+        rows = []
+        for x in reversed(source_rows[-500:]):
+            e = x["event"]
+            value = e.get("value")
+            if isinstance(value, (dict, list)):
+                value_text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            else:
+                value_text = "" if value is None else str(value)
+
+            role = ""
+            if x["family"] == "person":
+                role = "입실" if x["positive"] else "퇴실"
+            elif x["family"] == "motion":
+                role = "Motion ON" if x["positive"] else "Motion OFF"
+            elif x["family"] == "presence":
+                role = "재실" if x["positive"] else "퇴실"
+
+            rows.append({
+                "time": x["dt"].strftime("%Y-%m-%d %H:%M:%S"),
+                "positive": bool(x["positive"]),
+                "family": x["family"],
+                "role": role,
+                "capability": str(e.get("capability") or e.get("capabilityId") or ""),
+                "attribute": str(e.get("attribute") or e.get("attributeName") or ""),
+                "value": value_text,
+            })
+        return {
+            "roomName": ctx["roomName"],
+            "cameraDeviceId": ctx["cameraId"],
+            "camera": ctx["cameraLabel"],
+            "family": ctx["family"],
+            "familyLabel": family_label,
+            "count": len(rows),
+            "rows": rows,
+        }
+
+
+    def _render_report_extra_section(self) -> str:
+        cfg = self.load_report_extra()
+        if not cfg.get("enabled"):
+            return ""
+
+        title = html.escape(str(cfg.get("title") or "추가 자료"))
+        body_html = self._sanitize_report_extra_html(str(cfg.get("html") or ""))
+
+        figures = []
+        for x in cfg.get("images", []):
+            data_url = html.escape(str(x.get("dataUrl") or ""), quote=True)
+            caption = html.escape(str(x.get("caption") or ""))
+            name = html.escape(str(x.get("name") or "첨부 이미지"))
+            if not data_url:
+                continue
+            figcap = caption or name
+            figures.append(
+                "<figure class='extra-figure'>"
+                f"<img src='{data_url}' alt='{figcap}'>"
+                f"<figcaption>{figcap}</figcaption>"
+                "</figure>"
+            )
+
+        image_html = ""
+        if figures:
+            image_html = (
+                "<div class='extra-gallery'>"
+                + "".join(figures)
+                + "</div>"
+            )
+
+        if not body_html.strip() and not image_html:
+            return ""
+
+        return (
+            "<section class='page extra-page'>"
+            "<div class='topline'>"
+            f"<h2>{title}</h2>"
+            "<div class='biz'>Smart input device&nbsp;&nbsp;Business</div>"
+            "</div>"
+            "<div class='extra-edit-note'>자료 편집 메뉴에서 내용/이미지를 수정할 수 있습니다.</div>"
+            f"<div class='extra-content'>{body_html}</div>"
+            f"{image_html}"
+            "<div class='footer'><span>Additional Material</span><span>SAMJIN Confidential</span></div>"
+            "</section>"
+        )
+
+    def generate_report_html(
+        self,
+        location_id: str,
+        room_id: str,
+        start_s: str,
+        end_s: str,
+        limit: int,
+        idle_start_s: str,
+        idle_end_s: str,
+        *,
+        idle_options: IdleAnalysisOptions | None = None,
+    ) -> tuple[bytes, str]:
+        payload = self._report_payload(
+            location_id,
+            room_id,
+            start_s,
+            end_s,
+            limit,
+            idle_start_s,
+            idle_end_s,
+            idle_options=idle_options,
+        )
+
+        esc = self._html_escape
+        pct = self._html_pct
+        dur = self._html_duration
+
+        meta = payload["meta"]
+        summary = payload["summary"]
+        caps = payload["capabilities"]
+        devices = payload["devices"]
+        idle = payload["idle"]
+        extra_section = self._render_report_extra_section()
+
+        def pct_class(v: Any) -> str:
+            if v is None:
+                return "neutral"
+            try:
+                n = float(v)
+            except Exception:
+                return "neutral"
+            if n > 0:
+                return "good"
+            if n < 0:
+                return "bad"
+            return "neutral"
+
+        cap_rows = []
+        for x in caps:
+            split_html = (
+                f"<div class='metric-split'><span class='good'>Online {esc(x.get('online'))}</span> · "
+                f"<span class='bad'>Offline {esc(x.get('offline'))}</span>"
+                + (f" · Other {esc(x.get('other'))}" if int(x.get("other", 0) or 0) else "")
+                + "</div>"
+            )
+            if x.get("item") == "Total Report":
+                previous_cell = (
+                    f"<td class='num'><span class='previous-rating-value'>{esc(x.get('previous'))}</span>"
+                    f"<div class='previous-all-note'>전체 {esc(x.get('previousAll'))}</div></td>"
+                )
+            else:
+                previous_cell = f"<td class='num'>{esc(x.get('previous'))}</td>"
+
+            cap_rows.append(
+                "<tr>"
+                f"<td>{esc(x.get('item'))}</td>"
+                f"<td class='num current-metric'><span class='current-value'>{esc(x.get('current'))}</span>{split_html}</td>"
+                + previous_cell
+                + f"<td class='num'>{esc(x.get('delta'))}</td>"
+                + f"<td class='num {pct_class(x.get('reductionPct'))}'>{pct(x.get('reductionPct'))}</td>"
+                + "</tr>"
+            )
+
+        device_rows = []
+        for x in devices:
+            false_class = "bad" if int(x.get("falsePresent", 0) or 0) > 0 else "good"
+            health_state = str(x.get("healthState") or "UNKNOWN").upper()
+            health_class = (
+                "bad" if health_state == "OFFLINE"
+                else ("warnhealth" if health_state == "UNHEALTHY"
+                      else ("good" if health_state == "ONLINE" else "neutral"))
+            )
+            device_rows.append(
+                "<tr>"
+                f"<td>{esc(x.get('device'))}</td>"
+                f"<td class='{health_class}'>{esc(health_state)}</td>"
+                f"<td class='num'>{esc(x.get('currentTotal'))}</td>"
+                f"<td class='num'>{esc(x.get('previousTotal'))}</td>"
+                f"<td class='num {pct_class(x.get('reductionPct'))}'>{pct(x.get('reductionPct'))}</td>"
+                f"<td class='num'>{esc(x.get('illuminance'))}</td>"
+                f"<td class='num'>{esc(x.get('temperature'))}</td>"
+                f"<td class='num'>{esc(x.get('humidity'))}</td>"
+                f"<td class='num'>{esc(x.get('present'))}</td>"
+                f"<td class='num'>{esc(x.get('notPresent'))}</td>"
+                f"<td class='num {false_class}'>{esc(x.get('falsePresent'))}</td>"
+                f"<td class='num {false_class}'>{esc(x.get('falseEpisodes'))}</td>"
+                "</tr>"
+            )
+
+        idle_rows = []
+        for x in idle.get("devices", []):
+            bad = int(x.get("presentEvents", 0) or 0) > 0
+            idle_rows.append(
+                "<tr>"
+                f"<td>{esc(x.get('device'))}</td>"
+                f"<td class='num'>{esc(x.get('presentEvents'))}</td>"
+                f"<td class='num'>{esc(x.get('notPresentEvents'))}</td>"
+                f"<td class='num'>{esc(x.get('episodes'))}</td>"
+                f"<td>{esc(x.get('firstFalse') or '-')}</td>"
+                f"<td>{esc(x.get('lastFalse') or '-')}</td>"
+                f"<td>{esc(dur(x.get('maxEpisodeSeconds')))}</td>"
+                f"<td class='{'bad' if bad else 'good'}'>{esc(x.get('verdict'))}</td>"
+                "</tr>"
+            )
+
+        event_rows = []
+        for x in idle.get("falseEvents", []):
+            event_rows.append(
+                "<tr>"
+                f"<td>{esc(x.get('time'))}</td>"
+                f"<td>{esc(x.get('device'))}</td>"
+                f"<td>{esc(x.get('capability'))}</td>"
+                f"<td>{esc(x.get('attribute'))}</td>"
+                f"<td>{esc(x.get('value'))}</td>"
+                "<td class='bad'>오탐</td>"
+                "</tr>"
+            )
+
+        most_reduced = summary.get("mostReduced")
+        most_increased = summary.get("mostIncreased")
+        reduced_text = (
+            f"{esc(most_reduced.get('device'))} / {pct(most_reduced.get('reductionPct'))}"
+            if most_reduced else "-"
+        )
+        increased_text = (
+            f"{esc(most_increased.get('device'))} / {pct(most_increased.get('reductionPct'))}"
+            if most_increased else "-"
+        )
+
+        overall_red = summary.get("reductionPct")
+        false_present = int(summary.get("falsePresent", 0) or 0)
+        false_episode = int(summary.get("falseEpisodes", 0) or 0)
+        false_status = "오탐 확인" if false_present > 0 else "오탐 없음"
+        false_status_class = "bad" if false_present > 0 else "good"
+
+        report_html = f"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartThings 센싱 리포트 - {esc(meta.get('room'))}</title>
+<style>
+  :root {{
+    --navy:#173b70; --navy2:#24387d; --text:#1f2937; --sub:#667085;
+    --line:#d9dee6; --light:#f5f7fa; --good:#067647; --bad:#b42318; --white:#fff;
+  }}
+  *{{box-sizing:border-box}}
+  body{{margin:0;background:#eef2f6;color:var(--text);font-family:"Malgun Gothic","Noto Sans KR",Arial,sans-serif}}
+  .toolbar{{position:sticky;top:0;z-index:5;background:#fff;border-bottom:1px solid var(--line);padding:10px 18px;display:flex;gap:8px;justify-content:flex-end}}
+  .toolbar button{{border:1px solid var(--line);background:#f7f8fa;border-radius:8px;padding:9px 14px;font-weight:700;cursor:pointer}}
+  .wrap{{max-width:1220px;margin:20px auto 50px}}
+  .page{{background:#fff;margin:0 0 18px;padding:32px 38px 28px;min-height:680px;box-shadow:0 1px 7px rgba(16,24,40,.09);page-break-after:always}}
+  .cover{{display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;min-height:720px}}
+  .cover h1{{font-size:34px;margin:0 0 14px;color:#102a50;line-height:1.35}}
+  .cover .date{{font-size:18px;color:var(--sub);line-height:1.7}}
+  .cover .team{{margin-top:20px;font-size:14px;color:var(--sub)}}
+  .topline{{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px}}
+  .topline h2{{margin:0;font-size:24px;color:#142b4b}}
+  .biz{{font-size:11px;color:var(--navy2)}}
+  .meta{{font-size:12px;color:var(--sub);margin-bottom:16px}}
+  .cards{{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:12px 0 18px}}
+  .card{{border:1px solid var(--line);background:var(--light);border-radius:10px;padding:12px 14px}}
+  .card .k{{font-size:11px;color:var(--sub);margin-bottom:5px}}
+  .card .v{{font-size:23px;font-weight:800}}
+  .card .small{{font-size:11px;color:var(--sub);margin-top:4px;line-height:1.2;white-space:nowrap}}
+  .metric-split{{font-size:11px;font-weight:700;line-height:1.2;margin-top:4px;white-space:nowrap}}
+  .report-total-primary{{font-size:24px!important;font-weight:800!important;line-height:1.15}}
+  .current-value{{font-size:16px;font-weight:800;line-height:1.15}}
+  .previous-rating-value{{font-size:16px;font-weight:800;line-height:1.15}}
+  .previous-all-note{{font-size:10px;color:var(--sub);margin-top:4px;line-height:1.2}}
+  .good{{color:var(--good)!important;font-weight:700}}
+  .bad{{color:var(--bad)!important;font-weight:700}}
+  .warnhealth{{color:#b54708!important;font-weight:700}}
+  .neutral{{color:var(--text)!important}}
+  .section-note{{padding:10px 12px;background:#f8fafc;border:1px solid var(--line);border-radius:8px;font-size:12px;color:var(--sub);margin:8px 0 14px}}
+  table{{width:100%;border-collapse:collapse;table-layout:fixed;font-size:11px}}
+  th{{background:var(--navy2);color:#fff;padding:8px 7px;border:1px solid #e5e7eb;text-align:center}}
+  td{{padding:7px;border:1px solid var(--line);vertical-align:middle;word-break:keep-all;overflow-wrap:anywhere}}
+  tbody tr:nth-child(even) td{{background:#fafbfc}}
+  td.num{{text-align:center}}
+  .footer{{display:flex;justify-content:space-between;color:#7a8699;font-size:10px;margin-top:18px}}
+  .conclusion{{margin-top:14px;border:1px solid var(--line);border-radius:10px;overflow:hidden}}
+  .conclusion .row{{display:grid;grid-template-columns:180px 1fr 150px;border-bottom:1px solid var(--line)}}
+  .conclusion .row:last-child{{border-bottom:0}}
+  .conclusion .row>div{{padding:11px}}
+  .conclusion .head{{background:var(--navy2);color:#fff;font-weight:700;text-align:center}}
+  .formula{{font-size:11px;color:var(--sub);line-height:1.8;margin-top:20px}}
+  .extra-edit-note{{font-size:11px;color:var(--sub);margin:-6px 0 14px}}
+  .extra-content{{font-size:12px;line-height:1.6}}
+  .extra-content h2,.extra-content h3{{color:#173b70;margin:14px 0 8px}}
+  .extra-content table{{margin:8px 0 16px;font-size:11px}}
+  .extra-content th{{background:#e8eef6;color:#173b70;border:1px solid var(--line)}}
+  .extra-content td{{background:#fff}}
+  .extra-gallery{{display:grid;grid-template-columns:1fr;gap:14px;margin-top:14px}}
+  .extra-figure{{margin:0;break-inside:avoid}}
+  .extra-figure img{{display:block;max-width:100%;width:auto;max-height:540px;margin:0 auto;border:1px solid var(--line);object-fit:contain}}
+  .extra-figure figcaption{{font-size:10px;color:var(--sub);text-align:center;margin-top:5px}}
+  @media print {{
+    @page{{size:A4 landscape;margin:10mm}}
+    body{{background:#fff}}
+    .toolbar{{display:none}}
+    .wrap{{max-width:none;margin:0}}
+    .page{{box-shadow:none;margin:0;min-height:0;padding:16px 20px}}
+  }}
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <button onclick="window.print()">인쇄 / PDF 저장</button>
+  <button onclick="window.close()">닫기</button>
+</div>
+<div class="wrap">
+
+<section class="page cover">
+  <h1>SmartThings 센싱 리포트<br>오탐 / Report Count 분석</h1>
+  <div class="date">{esc(meta.get('generatedDate'))}<br>{esc(meta.get('location'))} / {esc(meta.get('room'))}</div>
+  <div class="team">Hardware Team</div>
+</section>
+
+<section class="page">
+  <div class="topline"><h2>SmartThings 센싱 리포트 : Summary</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
+  <div class="meta">현재 {esc(meta.get('currentStart'))} ~ {esc(meta.get('currentEnd'))} &nbsp;|&nbsp;
+    비교 {esc(meta.get('previousStart'))} ~ {esc(meta.get('previousEnd'))} &nbsp;|&nbsp; 기준: 직전 동일기간</div>
+  <div class="cards">
+    <div class="card"><div class="k">현재 Total Report</div><div class="v report-total-primary">{esc(summary.get('currentTotal'))}</div><div class="small"><span class="good">Online {esc(summary.get('onlineReportCount'))}</span> · <span class="bad">Offline {esc(summary.get('offlineReportCount'))}</span>{(" · Other " + esc(summary.get('otherHealthReportCount'))) if int(summary.get('otherHealthReportCount',0) or 0) else ""}</div></div>
+    <div class="card"><div class="k">직전 동일기간 Total</div><div class="v">{esc(summary.get('ratingOnlinePreviousTotal'))}</div><div class="small">ONLINE Rating 기준 · 전체 {esc(summary.get('previousTotal'))}</div></div>
+    <div class="card"><div class="k">Report 감소율</div><div class="v {pct_class(overall_red)}">{pct(overall_red)}</div><div class="small">ONLINE Device 기준</div></div>
+    <div class="card"><div class="k">오탐 Episode</div><div class="v {'bad' if false_episode else 'good'}">{false_episode}</div></div>
+    <div class="card"><div class="k">Offline Device</div><div class="v {'bad' if int(summary.get('offlineDevices',0) or 0) else 'good'}">{esc(summary.get('offlineDevices'))}/{esc(summary.get('healthDeviceCount'))}</div></div>
+  </div>
+  <div class="section-note">
+    {esc(idle.get('scope') or '무인시간')} {esc(idle.get('idleStart'))} ~ {esc(idle.get('idleEnd'))} &nbsp;|&nbsp;
+    오탐 Present {esc(summary.get('falsePresent'))}건 / 오탐 Device {esc(summary.get('falseDevices'))}/{esc(summary.get('deviceCount'))}
+    / Present 대비 {esc(summary.get('falseSharePct'))}%<br>
+    연결상태: Offline {esc(summary.get('offlineDevices'))}/{esc(summary.get('healthDeviceCount'))}
+    &nbsp;|&nbsp; Report 합계: Online {esc(summary.get('onlineReportCount'))} / Offline {esc(summary.get('offlineReportCount'))}
+    &nbsp;|&nbsp; Health 확인 {esc(summary.get('healthCheckedAt'))}
+  </div>
+  <table>
+    <thead><tr><th>구분</th><th>현재 기간</th><th>직전 동일기간</th><th>증감</th><th>감소율 %</th></tr></thead>
+    <tbody>{''.join(cap_rows)}</tbody>
+  </table>
+<div style="margin:8px 2px 18px 2px;font-size:11px;line-height:1.55;color:#667085;">
+  ※ <b>현재 Total</b>: 현재 설정된 시작 일시 ~ 종료 일시의 전체 Report 합계
+  (조도 + 온도 + 습도 + Present + Not Present 등)<br>
+  ※ <b>이전 Total</b>: 현재 기간과 동일한 길이의 직전 기간 전체 Report 합계<br>
+  ※ <b>Online / Offline Report</b>: 현재 Device 연결상태 기준으로 해당 Device가 조회기간 동안 발생시킨 Report 합계<br>
+  ※ <b>Total Report 감소율</b>: 현재 ONLINE Device만 Rating 대상이며 OFFLINE Device는 감소율 계산에서 제외<br>
+  ※ <b>직전 동일기간 Total</b>: 감소율과 동일하게 현재 ONLINE Device와 동일한 Device들의 직전기간 Report 합계로 표시하며, 전체 Device 합계는 보조값으로 표시
+</div>
+  <div class="footer"><span>Page 2</span><span>SAMJIN Confidential</span></div>
+</section>
+
+<section class="page">
+  <div class="topline"><h2>Device별 Report Count 비교 / 감소율</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
+  <div class="meta">감소율(+) = 직전 동일기간 대비 Report 횟수 감소</div>
+  <table>
+    <thead><tr>
+      <th>Device</th><th>상태</th><th>현재 Total</th><th>이전 Total</th><th>감소율 %</th>
+      <th>조도</th><th>온도</th><th>습도</th><th>Present</th><th>Not Present</th><th>오탐 Present</th><th>오탐 Episode</th>
+    </tr></thead>
+    <tbody>{''.join(device_rows)}</tbody>
+  </table>
+  <div class="footer"><span>Page 3</span><span>SAMJIN Confidential</span></div>
+</section>
+
+<section class="page">
+  <div class="topline"><h2>무인시간 오탐지 분석</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
+  <div class="meta">
+    {esc(idle.get('scope') or '무인시간')} {esc(idle.get('idleStart'))} ~ {esc(idle.get('idleEnd'))}
+    &nbsp;|&nbsp; 적용 {esc(idle.get('windowCount'))}구간 · 총 무인시간 {esc(dur(idle.get('idleSeconds')))}
+    {f" · 카메라 판정 보류 {esc(idle['unresolvedCount'])}일" if idle.get("unresolvedCount") else ""}<br>
+    {esc(idle.get('rule'))}
+  </div>
+  <div class="cards">
+    <div class="card"><div class="k">오탐 Present</div><div class="v {'bad' if false_present else 'good'}">{false_present}</div></div>
+    <div class="card"><div class="k">오탐 Episode</div><div class="v {'bad' if false_episode else 'good'}">{false_episode}</div></div>
+    <div class="card"><div class="k">오탐 Device</div><div class="v {'bad' if int(summary.get('falseDevices',0) or 0) else 'good'}">{esc(summary.get('falseDevices'))}/{esc(summary.get('deviceCount'))}</div></div>
+    <div class="card"><div class="k">Present 대비 오탐</div><div class="v {'bad' if float(summary.get('falseSharePct',0) or 0) else 'good'}">{esc(summary.get('falseSharePct'))}%</div></div>
+  </div>
+  <table>
+    <thead><tr><th>Device</th><th>오탐 Present</th><th>Not Present</th><th>Episode</th><th>최초 오탐</th><th>마지막 오탐</th><th>최대 유지</th><th>판정</th></tr></thead>
+    <tbody>{''.join(idle_rows)}</tbody>
+  </table>
+  <div class="footer"><span>Page 4</span><span>SAMJIN Confidential</span></div>
+</section>
+
+<section class="page">
+  <div class="topline"><h2>오탐 Event 상세</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
+  <div class="meta">무인시간 중 오탐으로 판정된 Present / motion active 원시 이벤트</div>
+  <table>
+    <thead><tr><th>Time</th><th>Device</th><th>Capability</th><th>Attribute</th><th>Value</th><th>판정</th></tr></thead>
+    <tbody>{''.join(event_rows) if event_rows else "<tr><td colspan='6' style='text-align:center'>오탐 Event 없음</td></tr>"}</tbody>
+  </table>
+  <div class="footer"><span>Page 5</span><span>SAMJIN Confidential</span></div>
+</section>
+
+<section class="page">
+  <div class="topline"><h2>내부 검토 요약</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
+  <div class="conclusion">
+    <div class="row"><div class="head">검토 항목</div><div class="head">결과</div><div class="head">판단</div></div>
+    <div class="row"><div>Report Count</div><div>ONLINE Rating 현재 {esc(summary.get('ratingOnlineCurrentTotal'))} / 이전 {esc(summary.get('ratingOnlinePreviousTotal'))} / 감소율 {pct(overall_red)} · 전체 현재 {esc(summary.get('currentTotal'))} / 전체 이전 {esc(summary.get('previousTotal'))}</div><div class="{pct_class(overall_red)}">{'감소' if (overall_red is not None and float(overall_red)>0) else ('증가' if (overall_red is not None and float(overall_red)<0) else '동일/비교')}</div></div>
+    <div class="row"><div>무인시간 오탐</div><div>Present {false_present}건 / Episode {false_episode}회 / Device {esc(summary.get('falseDevices'))}대</div><div class="{false_status_class}">{false_status}</div></div>
+    <div class="row"><div>Device 연결상태</div><div>Offline {esc(summary.get('offlineDevices'))}/{esc(summary.get('healthDeviceCount'))}대 / Report Online {esc(summary.get('onlineReportCount'))} · Offline {esc(summary.get('offlineReportCount'))} / Health 확인 {esc(summary.get('healthCheckedAt'))}</div><div class="{'bad' if int(summary.get('offlineDevices',0) or 0) else 'good'}">{'오프라인 확인' if int(summary.get('offlineDevices',0) or 0) else '정상'}</div></div>
+    <div class="row"><div>Report 감소 최대 Device</div><div>{reduced_text}</div><div>감소 기여</div></div>
+    <div class="row"><div>Report 증가 Device</div><div>{increased_text}</div><div>추가 확인</div></div>
+  </div>
+  <div class="formula">
+    ※ Report 감소율(%) = 현재 ONLINE Device만 대상으로 (직전 동일기간 Report - 현재 Report) / 직전 동일기간 Report × 100<br>
+    ※ 오탐 판정 기준: {esc(idle.get('rule'))}<br>
+    ※ 비교기간 = 현재 조회기간과 길이가 동일한 직전 기간<br>
+    ※ Offline Device는 SmartThings Device Health의 현재 연결상태이며 Report 이벤트 Total과 별도 집계
+  </div>
+  <div class="footer"><span>Page 6</span><span>SAMJIN Confidential</span></div>
+</section>
+
+{extra_section}
+
+</div>
+</body>
+</html>"""
+
+        safe_room = re.sub(r'[^0-9A-Za-z가-힣_-]+', "_", meta.get("room", "") or "Room")
+        date_stamp = datetime.now(KST).strftime("%Y%m%d")
+
+        # 같은 날짜/같은 Room 기준으로 01, 02, 03... 순번 자동 증가.
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        report_bytes = report_html.encode("utf-8")
+        seq = 1
+        while True:
+            filename = f"SmartThings_Report_{safe_room}_{date_stamp}_{seq:02d}.html"
+            saved_path = REPORT_DIR / filename
+            try:
+                with saved_path.open("xb") as output:
+                    output.write(report_bytes)
+                return report_bytes, filename
+            except FileExistsError:
+                seq += 1
+
+    def export_csv(self, job_id: str = "") -> bytes:
+        report = self._report_for_export(job_id).report
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow([
+            "Location", "Room", "Device", "조도 Report", "온도 Report", "습도 Report",
+            "Present", "Not Present", "재실 전체", "Total",
+            "History 조회건수", "상한도달",
+        ])
+        for d in report["devices"]:
+            c = d["counts"]
+            w.writerow([
+                d.get("location", report.get("selectedLocation", "")), d["room"], d["label"],
+                c["illuminance"], c["temperature"],
+                c["humidity"], c["presence_present"], c["presence_not_present"],
+                c["presence_total"], c["total"], d["eventFetched"],
+                "Y" if d["truncated"] else "",
+            ])
+
+        w.writerow([])
+        w.writerow(["날짜별 Room 집계"])
+        w.writerow([
+            "Date", "Location", "Room", "조도", "온도", "습도",
+            "Present", "Not Present", "재실 전체", "Total",
+        ])
+        for row in report["daily"]:
+            for room in report["roomNames"]:
+                c = row["rooms"][room]
+                w.writerow([
+                    row["date"], report.get("selectedLocation", ""), room,
+                    c["illuminance"], c["temperature"],
+                    c["humidity"], c["presence_present"],
+                    c["presence_not_present"], c["presence_total"], c["total"],
+                ])
+
+        w.writerow([])
+        w.writerow(["날짜별 Device Report Count"])
+        w.writerow([
+            "Date", "Location", "Room", "Device",
+            "조도 Report", "온도 Report", "습도 Report",
+            "Present", "Not Present", "재실 전체", "Total",
+        ])
+        for row in report.get("dailyDevices", []):
+            c = row["counts"]
+            w.writerow([
+                row["date"], report.get("selectedLocation", ""),
+                row["room"], row["label"],
+                c["illuminance"], c["temperature"], c["humidity"],
+                c["presence_present"], c["presence_not_present"],
+                c["presence_total"], c["total"],
+            ])
+
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+    def export_raw_csv(self, job_id: str = "") -> bytes:
+        snapshot = self._report_for_export(job_id)
+
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow([
+            "Time(KST)", "Location", "Room", "Device",
+            "Component", "Capability", "Attribute",
+            "Value", "Unit", "집계대상",
+        ])
+        location_name = snapshot.report.get("selectedLocation", "")
+        for row in snapshot.raw_rows:
+            w.writerow([
+                row.get("time", ""),
+                location_name,
+                row.get("room", ""),
+                row.get("device", ""),
+                row.get("component", ""),
+                row.get("capability", ""),
+                row.get("attribute", ""),
+                row.get("value", ""),
+                row.get("unit", ""),
+                "Y" if row.get("aggregate") else "",
+            ])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+PAGE = r'''<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SmartThings 센싱 리포트</title>
+<style>
+:root{--bg:#f2f4f7;--panel:#fff;--text:#182230;--sub:#667085;--line:#e4e7ec;--blue:#2f6fed;--side:#e9eef6;--active:#dbe7fb;--good:#067647;--bad:#b42318}
+*{box-sizing:border-box} body{margin:0;background:var(--bg);font-family:"Segoe UI","Malgun Gothic",Arial,sans-serif;color:var(--text)}
+.top{background:#fff;border-bottom:1px solid #e6e9ef;padding:14px 22px;position:sticky;top:0;z-index:5}
+.toprow{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.report-actions{display:flex;gap:10px;align-items:center;justify-content:flex-start;flex-wrap:wrap;margin-top:10px}.brand{font-size:23px;font-weight:800;margin-right:12px;align-self:center}
+.field{min-width:160px}.field.wide{min-width:260px}.field label{font-size:11px;color:var(--sub);display:block;margin-bottom:4px}
+select,input{width:100%;padding:8px 10px;border:1px solid #d0d5dd;border-radius:8px;background:#fff}
+button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:pointer;text-decoration:none}
+.primary{background:var(--blue);color:#fff}.ghost{background:#f2f4f7;color:#344054}
+.extra-modal{position:fixed;inset:0;z-index:100;background:rgba(15,23,42,.48);display:none;align-items:flex-start;justify-content:center;padding:28px 18px;overflow:auto}
+.extra-panel{width:min(1050px,96vw);background:#fff;border-radius:14px;box-shadow:0 18px 60px rgba(16,24,40,.25);overflow:hidden}
+.extra-head{display:flex;align-items:center;justify-content:space-between;padding:14px 18px;border-bottom:1px solid var(--line)}
+.extra-head h2{margin:0;font-size:18px}
+.extra-body{padding:16px 18px 18px}
+.extra-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+.extra-row label{font-size:12px;color:var(--sub)}
+.extra-title{max-width:460px}
+.extra-editor-tools{display:flex;gap:7px;flex-wrap:wrap;margin:10px 0}
+.extra-editor{min-height:260px;border:1px solid #d0d5dd;border-radius:10px;padding:14px;background:#fff;overflow:auto;line-height:1.55;font-size:13px}
+.extra-editor:focus{outline:2px solid #dbe7fb;border-color:#84adff}
+.extra-editor table{width:100%;border-collapse:collapse;margin:8px 0}
+.extra-editor th,.extra-editor td{border:1px solid #d0d5dd;padding:7px}
+.extra-editor th{background:#e8eef6;color:#173b70}
+.extra-images{display:grid;grid-template-columns:repeat(2,minmax(280px,1fr));gap:10px;margin-top:12px}
+.extra-image-item{border:1px solid var(--line);border-radius:10px;padding:10px;background:#fafbfc}
+.extra-image-item img{display:block;width:100%;height:180px;object-fit:contain;background:#fff;border:1px solid var(--line);border-radius:6px}
+.extra-image-item input{margin-top:8px}
+.extra-image-actions{display:flex;justify-content:flex-end;margin-top:7px}
+.extra-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--line);background:#fafbfc}
+.extra-help{font-size:11px;color:var(--sub);line-height:1.5;margin:8px 0}
+.camera-panel{width:min(960px,96vw)}
+.camera-config-grid{display:grid;grid-template-columns:2fr 1.2fr 1fr;gap:10px;align-items:end}
+.camera-tolerance-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:10px}
+.camera-history-scroll{max-height:520px;overflow:auto;border:1px solid var(--line);border-radius:9px}
+.camera-history-scroll table{margin:0}
+.camera-positive{font-weight:800;color:#175cd3}
+.camera-negative{color:#667085}
+.camera-source{font-size:10px;color:#667085;margin-top:2px}
+@media(max-width:800px){.camera-config-grid,.camera-tolerance-grid{grid-template-columns:1fr}}
+@media(max-width:760px){.extra-images{grid-template-columns:1fr}}
+.statusbar{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
+.end-datetime-field{
+  position:relative;
+}
+.test-period-inline{
+  position:absolute;
+  left:2px;
+  top:calc(100% + 4px);
+  margin:0;
+  padding:0;
+  min-height:24px;
+  font-size:18px;
+  font-weight:800;
+  line-height:24px;
+  color:#3f5f91;
+  white-space:nowrap;
+  z-index:2;
+}
+}
+.login-help{font-size:11px !important;color:#667085;margin-top:6px}.pill{font-size:11px;padding:4px 8px;background:#f2f4f7;border-radius:999px;color:#475467}.pill.good{background:#ecfdf3;color:var(--good)}
+.shell{display:grid;grid-template-columns:220px 1fr;min-height:calc(100vh - 110px)}
+.sidebar{background:var(--side);padding:14px 10px;border-right:1px solid #d8dee9}.side-title{font-size:12px;color:#667085;padding:5px 9px 10px}
+.room-btn{width:100%;text-align:left;background:transparent;color:#344054;border:0;padding:11px 12px;border-radius:10px;margin:2px 0;font-weight:650}.room-btn:hover{background:#e1e7f1}.room-btn.active{background:#fff;color:#1d2939;box-shadow:0 1px 2px rgba(16,24,40,.08)}
+.room-count{float:right;color:#98a2b3;font-size:11px}
+.main{padding:20px}.hero{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}.hero h1{font-size:26px;margin:0}.hero .sub{color:#667085;margin-top:4px;font-size:13px}
+.msg{padding:10px 12px;border-radius:8px;margin-bottom:13px;font-size:13px;white-space:pre-wrap}.info{background:#eff8ff;color:#175cd3}.err{background:#fef3f2;color:#b42318}.warn{background:#fffaeb;color:#b54708}
+.progress{height:6px;background:#e4e7ec;border-radius:99px;overflow:hidden;margin-bottom:14px}.progress span{display:block;height:100%;width:0;background:var(--blue)}
+.summary{display:grid;grid-template-columns:repeat(6,minmax(120px,1fr));gap:10px;margin-bottom:16px}.sumcard{background:#fff;border:1px solid #e4e7ec;border-radius:13px;padding:13px}.sumcard .k{font-size:11px;color:#667085}.sumcard .v{font-size:23px;font-weight:800;margin-top:3px}
+.sumcard .sub{font-size:16px;color:#667085;margin-top:4px;line-height:1.2;white-space:nowrap}.sumcard .sub .on{color:#067647;font-weight:800}.sumcard .sub .off{color:#b42318;font-weight:800}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(220px,1fr));gap:12px}.device{background:#fff;border:1px solid #e4e7ec;border-radius:16px;padding:16px;min-height:145px;box-shadow:0 1px 2px rgba(16,24,40,.05)}
+.device.offline-device{border:2px solid #f04438;background:#fff8f7}
+.device.unhealthy-device{border:2px solid #f79009;background:#fffcf5}
+.device-name-line{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.health-badge{display:inline-flex;align-items:center;border-radius:999px;padding:2px 7px;font-size:10px;font-weight:800;line-height:1.35}
+.health-badge.offline{background:#fee4e2;color:#b42318;border:1px solid #fecdca}
+.health-badge.unhealthy{background:#fef0c7;color:#b54708;border:1px solid #fedf89}
+.health-badge.online{background:#d1fadf;color:#067647;border:1px solid #a6f4c5}
+.health-badge.unknown{background:#f2f4f7;color:#667085;border:1px solid #e4e7ec}
+.device-top{display:flex;justify-content:space-between;gap:8px}.device-name{font-weight:800;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.total{font-size:12px;background:#f2f4f7;padding:4px 7px;border-radius:99px;color:#475467}.device-room{font-size:11px;color:#98a2b3;margin-top:3px}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:14px}.metric{background:#f8fafc;border-radius:9px;padding:8px}.metric .k{font-size:10px;color:#667085}.metric .v{font-size:16px;font-weight:750;margin-top:2px}.presence{margin-top:9px;font-size:11px;color:#667085}
+.tablebox{margin-top:18px;background:#fff;border:1px solid #e4e7ec;border-radius:13px;overflow:auto}
+.raw-tablebox{overflow:visible;position:relative;z-index:3}.table-title{font-weight:800;padding:13px 14px;border-bottom:1px solid #eaecf0}table{width:100%;border-collapse:collapse;font-size:12px}th,td{padding:8px 10px;border-bottom:1px solid #f0f2f5;text-align:right;white-space:nowrap}th{background:#f9fafb;color:#667085}th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+.empty{background:#fff;border:1px dashed #d0d5dd;border-radius:14px;padding:40px;text-align:center;color:#667085}
+.raw-console-box{background:#111;border-radius:12px;overflow:hidden;border:1px solid #333;margin-top:12px}
+.raw-console-head{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:11px 14px;background:#1b1b1b;color:#fff;border-bottom:1px solid #3d3d3d}
+.raw-console-title{font-weight:800;font-size:15px}
+.raw-console-meta{font-size:11px;color:#bdbdbd}
+.raw-scroll{overflow:auto;max-height:520px}
+.raw-console{width:100%;border-collapse:collapse;font-family:Consolas,"Courier New","Malgun Gothic",monospace;font-size:12px;background:#111;color:#e8e8e8}
+.raw-console th,.raw-console td{padding:7px 10px;border-bottom:1px solid #2f2f2f;text-align:left;white-space:nowrap}
+.raw-console th{position:sticky;top:0;background:#111;color:#d7d7d7;border-bottom:2px solid #aaa;z-index:1}
+.raw-console td.value{font-weight:700}
+.raw-console tr.day-break td{border-top:2px solid #888}
+.raw-console tr.aggregate td:last-child{color:#7fd17f}
+.raw-tools{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.raw-tools select{width:auto;min-width:180px;padding:6px 8px}
+.multi-filter{position:relative;display:inline-block}
+.multi-filter-btn{min-width:210px;background:#fff;border:1px solid #d0d5dd;border-radius:8px;padding:7px 10px;text-align:left;font-weight:600;color:#344054}
+.multi-filter-menu{display:none;position:absolute;right:0;top:calc(100% + 5px);z-index:100;min-width:230px;max-height:360px;overflow-y:auto;background:#fff;border:1px solid #d0d5dd;border-radius:10px;box-shadow:0 8px 24px rgba(16,24,40,.16);padding:8px}
+.multi-filter.open .multi-filter-menu{display:block}
+.multi-filter-menu label{display:flex;align-items:center;gap:8px;padding:7px 8px;margin:0;border-radius:7px;color:#344054;font-size:13px;cursor:pointer}
+.multi-filter-menu label:hover{background:#f2f4f7}
+.multi-filter-menu input{width:auto;margin:0}
+.multi-filter-actions{display:flex;gap:6px;padding:7px 8px 3px;border-top:1px solid #eaecf0;margin-top:5px}
+.multi-filter-actions button{padding:6px 8px;font-size:12px}
+
+.idle-box{overflow:visible}
+.idle-controls,.idle-fields,.idle-actions,.idle-views{display:flex;gap:10px;align-items:end;flex-wrap:wrap}
+.idle-controls,.idle-views{padding:13px 14px;border-bottom:1px solid #eaecf0}
+.idle-fields input[type=datetime-local]{min-width:198px}
+.idle-actions{gap:8px}
+.idle-note{font-size:12px;color:#475467;padding:9px 14px;background:#f9fafb;border-bottom:1px solid #eaecf0}
+.idle-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;padding:12px 14px}
+.idle-summary .sumcard{margin:0}
+.idle-verdict-ok{color:#067647;font-weight:800}
+.idle-verdict-bad{color:#b42318;font-weight:800}
+.idle-detail{padding:0 14px 14px}
+.idle-detail summary{cursor:pointer;font-weight:800;padding:9px 0;color:#344054}
+.idle-event-table{border:1px solid #eaecf0;border-radius:9px;overflow:auto;max-height:340px}
+.idle-section-title{font-size:12px;font-weight:800;color:#344054;padding:10px 14px 6px}
+.idle-day-link{color:#175cd3;background:none;padding:0;text-decoration:underline;text-underline-offset:2px;font-weight:700}
+.idle-views [aria-pressed=true]{background:#eaf1ff;color:#1849a9;box-shadow:inset 0 0 0 1px #b9cef6}
+.idle-views .idle-fields{align-items:center}
+.idle-box [hidden]{display:none}
+@media(max-width:630px){.idle-controls .field{width:100%}.idle-fields{width:100%}}
+.fluct-box{margin-top:18px;background:#fff;border:1px solid #e4e7ec;border-radius:13px;overflow:hidden;container-type:inline-size}
+.fluct-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:13px 14px;border-bottom:1px solid #eaecf0}
+.fluct-title{font-weight:800}
+.fluct-tools{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.fluct-tools select{width:auto;min-width:150px;padding:6px 8px}
+.chart-zoom-help{flex-basis:100%;display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;margin:0}
+.chart-zoom-range{font-weight:600;color:#334155}
+.fluct-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:12px}
+.fluct-card{border:1px solid #e4e7ec;border-radius:12px;padding:12px;min-width:0}
+.fluct-card h3{font-size:14px;margin:0 0 3px}
+.fluct-meta{font-size:11px;color:#667085;margin-bottom:8px}
+.chart-wrap{position:relative;min-height:332px}
+.fluct-svg{display:block;width:100%;height:332px;cursor:crosshair}
+.chart-plot{fill:#f8fafc}
+.chart-axis{stroke:#64748b;stroke-width:1}
+.chart-grid{stroke:#cbd5e1;stroke-width:1}
+.chart-grid-minor{stroke:#e2e8f0;stroke-width:1;stroke-dasharray:2 3}
+.chart-line{fill:none;stroke-width:2.25;stroke-linejoin:round;stroke-linecap:round}
+.chart-state-line{stroke-width:3;stroke-opacity:.8}
+.chart-dot{stroke:#fff;stroke-width:1.5}
+.chart-overlap{fill:none;stroke:#334155;stroke-width:1.25}
+.chart-tooltip{position:absolute;z-index:8;pointer-events:none;max-width:min(295px,100%);padding:8px 10px;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#fff;font-size:12px;line-height:1.4;box-shadow:0 4px 14px #0003;overflow-wrap:anywhere}
+.chart-tooltip .tt-time{color:#bfdbfe;margin-bottom:4px}
+.chart-tooltip .tt-device{font-weight:700}
+.chart-label{font-size:11px;font-weight:600;fill:#334155;font-family:"Segoe UI","Malgun Gothic",Arial,sans-serif}
+.chart-axis-title,.chart-date{font-size:10px;fill:#475569}
+.chart-legend{display:flex;gap:10px;flex-wrap:wrap;margin-top:7px;font-size:12px;font-weight:600;color:#475467}
+.legend-item{display:inline-flex;align-items:center;gap:5px}
+.legend-swatch{width:18px;height:3px;border-radius:3px;display:inline-block;background:currentColor}
+.legend-event .legend-swatch{width:8px;height:8px;border-radius:50%}
+.fluct-empty{height:332px;display:flex;align-items:center;justify-content:center;color:#667085;background:#f9fafb;border-radius:9px}
+@media(max-width:1000px){.fluct-grid{grid-template-columns:1fr}}
+@container(max-width:880px){.fluct-grid{grid-template-columns:1fr}}
+
+@media(max-width:1250px){.grid{grid-template-columns:repeat(3,1fr)}.summary{grid-template-columns:repeat(3,1fr)}}@media(max-width:900px){.shell{grid-template-columns:1fr}.sidebar{display:flex;overflow:auto;border-right:0;border-bottom:1px solid #d8dee9}.side-title{display:none}.room-btn{min-width:150px}.grid{grid-template-columns:repeat(2,1fr)}}@media(max-width:600px){.grid{grid-template-columns:1fr}.summary{grid-template-columns:1fr 1fr}}
+</style>
+</head><body>
+<div class="top">
+ <div class="toprow">
+  <div class="brand">SmartThings 센싱 리포트</div>
+<div class="field wide"><label>장소 (개인/공유)</label><select id="location" disabled onchange="locationChanged(true)"><option>연결 후 선택</option></select></div>
+  <div class="field"><label>시작 일시</label><input id="start" type="datetime-local" step="60"></div>
+  <div class="field end-datetime-field"><label>종료 일시</label><input id="end" type="datetime-local" step="60">
+    <div class="test-period-inline"><span id="testPeriodText">테스트기간 -</span></div></div>
+  <div class="field" style="min-width:120px"><label>Device 상한</label><input id="limit" type="number" min="100" max="5000" step="100" value="1000"></div>
+  <button id="connect" class="ghost" onclick="connect()">연결 / 로그인</button>
+  <button id="autoLogin" class="ghost" onclick="autoLoginConnect()">자동로그인</button>
+  <button id="logoutBtn" class="ghost" onclick="logoutSmartThings()">로그아웃 / 계정전환</button>
+  <button id="run" class="primary" onclick="startReport()">리포트 조회</button>
+  <button class="ghost" onclick="setRange(0)">오늘</button>
+  <button class="ghost" onclick="setRange(6)">7일</button>
+ </div>
+ <div class="report-actions">
+  <a id="reportHtmlBtn" class="btn ghost" href="#" onclick="openReportHtml();return false;">Report HTML</a>
+  <a id="reportExtraBtn" class="btn ghost" href="#" onclick="openReportExtraEditor();return false;">자료 편집</a>
+  <a class="btn ghost" href="/api/export_raw.csv" data-export="/api/export_raw.csv">Raw CSV</a>
+  <a class="btn ghost" href="/api/export.csv" data-export="/api/export.csv">Report CSV</a>
+ </div>
+ <div id="status" class="statusbar"></div>
+ <div class="login-help" style="font-size:11px !important;line-height:1.25 !important;">※ Device 상한 기본 1000 / 최대 5000. 한 번 조회한 동일 Room/동일 시간범위는 결과 캐시로 즉시 표시하며, 시작/종료시간 변경 시 기존 cache와 비교하여 부족한 시간 구간만 SmartThings에 요청합니다. 브라우저 ↻ 새로고침(Ctrl+R) 시 기존 Location/Room/시작 일시를 복원하고 종료 일시를 현재 시각으로 갱신한 뒤 리포트를 자동 재조회합니다.</div>
+</div>
+<div class="shell">
+ <aside class="sidebar"><div class="side-title">ROOM</div><div id="roomList"></div></aside>
+ <main class="main">
+  <div class="hero"><div><h1 id="pageTitle">Room을 선택하세요</h1><div id="pageSub" class="sub">SmartThings 앱처럼 장소 → Room을 선택합니다.</div></div></div>
+  <div id="message"></div><div id="progressBox" class="progress" style="display:none"><span id="progressBar"></span></div>
+  <div id="summary" class="summary" style="display:none"></div>
+  <div id="deviceGrid" class="grid"><div class="empty">연결 후 왼쪽에서 Room을 선택하고 리포트 조회를 누르세요.</div></div>
+  <div class="tablebox">
+    <div class="table-title" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
+      <span>Device별 Report Count</span>
+      <span id="deviceTableRange" class="pill"></span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Room</th>
+          <th>Device</th>
+          <th>조도</th>
+          <th>온도</th>
+          <th>습도</th>
+          <th>Present</th>
+          <th>Not Present</th>
+          <th>재실 전체</th>
+          <th>Total</th>
+          <th>상태</th>
+        </tr>
+      </thead>
+      <tbody id="dailyRows"><tr><td colspan="10" style="text-align:center">데이터 없음</td></tr></tbody>
+    </table>
+  </div>
+
+
+  <section class="tablebox idle-box" aria-labelledby="idleTitle">
+    <div class="table-title" style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center">
+      <span id="idleTitle">무인시간 오탐 분석</span>
+      <span id="idleReportRange" class="pill">리포트 조회 후 사용</span>
+    </div>
+    <div class="idle-controls">
+      <div class="field">
+        <label for="idleMode">분석 방식</label>
+        <select id="idleMode">
+          <option value="schedule">매일 같은 시간대</option>
+          <option value="camera">카메라 기준 자동</option>
+          <option value="manual">실제 퇴실·입실 직접 입력</option>
+        </select>
+      </div>
+      <div id="idleScheduleFields" class="idle-fields">
+        <div class="field">
+          <label for="idleRangeMode">분석 기간</label>
+          <select id="idleRangeMode">
+            <option value="report">상단 테스트기간</option>
+            <option value="custom">기간 직접 지정</option>
+          </select>
+        </div>
+        <div id="idleCustomRange" class="idle-fields" hidden>
+          <div class="field">
+            <label for="idleRangeStart">기간 시작일</label>
+            <input id="idleRangeStart" type="date">
+          </div>
+          <div class="field">
+            <label for="idleRangeEnd">기간 종료일</label>
+            <input id="idleRangeEnd" type="date">
+          </div>
+        </div>
+        <div class="field">
+          <label id="idleDailyStartLabel" for="idleDailyStart">매일 무인 시작</label>
+          <input id="idleDailyStart" type="time" value="19:00" step="60">
+        </div>
+        <div class="field">
+          <label id="idleDailyEndLabel" for="idleDailyEnd">매일 무인 종료</label>
+          <input id="idleDailyEnd" type="time" value="07:00" step="60">
+        </div>
+      </div>
+      <div id="idleManualFields" class="idle-fields" hidden>
+        <div class="field">
+          <label for="idleLastExit">마지막 실제 퇴실</label>
+          <input id="idleLastExit" type="datetime-local" step="60">
+        </div>
+        <div class="field">
+          <label for="idleFirstEntry">최초 실제 입실</label>
+          <input id="idleFirstEntry" type="datetime-local" step="60">
+        </div>
+      </div>
+      <div class="idle-actions">
+        <button id="idleAnalyzeBtn" type="button" class="primary" onclick="analyzeIdle()" disabled>오탐 분석</button>
+        <button type="button" class="ghost" onclick="openCameraHistory()">카메라 기록 확인</button>
+        <button type="button" class="ghost" onclick="openCameraConfig()">카메라 연동 설정</button>
+      </div>
+    </div>
+    <div id="idleHint" class="idle-note" role="status">상단에서 리포트를 조회한 뒤 오탐 분석을 실행하세요.</div>
+
+    <div id="idleResults" hidden>
+      <div class="idle-views">
+        <div class="idle-fields" role="group" aria-label="분석 결과 보기">
+          <button id="idlePeriodView" type="button" class="ghost" aria-pressed="true" onclick="showIdleView('period')">기간 누적</button>
+          <button id="idleDayView" type="button" class="ghost" aria-pressed="false" onclick="showIdleView('day')">일별 (Day)</button>
+        </div>
+        <div class="field" id="idleDayField" hidden>
+          <label for="idleDay">기준일</label>
+          <select id="idleDay" onchange="renderIdleResults()"></select>
+        </div>
+      </div>
+      <div id="idleSummaryScope" class="idle-section-title">요약 · ONLINE 센서 기준</div>
+      <div id="idleSummary" class="idle-summary"></div>
+
+      <div id="idleDaysSection">
+        <div class="idle-section-title">날짜별 결과 · ONLINE 센서 기준 · 날짜를 누르면 일별 상세를 엽니다</div>
+        <div style="overflow:auto">
+          <table>
+            <thead><tr><th>기준일</th><th>적용 시간</th><th>무인시간</th><th>오탐 Present</th><th>Not Present</th><th>오탐 Episode</th><th>오탐 Device</th><th>오탐율</th><th>판정</th></tr></thead>
+            <tbody id="idleDayRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="idleDevicesSection">
+        <div id="idleDeviceTitle" class="idle-section-title">Device별 결과</div>
+        <div style="overflow:auto">
+          <table>
+            <thead><tr><th>Room</th><th>Device</th><th>오탐 Present</th><th>Not Present</th><th>오탐 Episode</th><th>오탐 구간</th><th>오탐율</th><th>최초 오탐</th><th>마지막 오탐</th><th>최대 유지시간</th><th>판정</th></tr></thead>
+            <tbody id="idleDeviceRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="idleEventsSection" class="idle-detail">
+        <details id="idleDetailBox">
+          <summary>오탐 Present 이벤트 상세 <span id="idleEventCount" class="pill">0건</span></summary>
+          <div class="idle-event-table">
+            <table>
+              <thead><tr><th>기준일</th><th>Time</th><th>Device</th><th>Capability</th><th>Attribute</th><th>Value</th><th>판정</th></tr></thead>
+              <tbody id="idleEventRows"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <div class="fluct-box">
+    <div class="fluct-head">
+      <div>
+        <div class="fluct-title">Sensor Fluctuation Dashboard</div>
+        <div class="fluct-meta">선택 조회기간의 Raw History 기준 시간 변화</div>
+      </div>
+      <div class="fluct-tools">
+        <select id="chartMetric" onchange="refreshFluctuationCharts()">
+          <option value="illuminance">조도</option>
+          <option value="temperature">온도</option>
+          <option value="humidity">습도</option>
+          <option value="presence">재실</option>
+          <option value="absence">퇴실</option>
+          <option value="presence_absence">재실/퇴실</option>
+        </select>
+        <select id="chartDevice" onchange="refreshFluctuationCharts()">
+          <option value="">Device 선택</option>
+        </select>
+        <button type="button" class="ghost" onclick="refreshFluctuationCharts()">그래프 새로고침</button>
+        <button id="chartResetZoom" type="button" class="ghost" onclick="resetChartZoom()" disabled>전체 보기</button>
+      </div>
+      <div class="fluct-meta chart-zoom-help">
+        <span>그래프 위에서 휠 ↑ 확대 · 휠 ↓ 축소</span>
+        <span>재실·퇴실은 감지 시각을 점으로, 확대 시 전환이 확인된 구간을 선으로 표시합니다.</span>
+        <span id="chartZoomRange" class="chart-zoom-range" hidden></span>
+      </div>
+    </div>
+    <div class="fluct-grid">
+      <section class="fluct-card">
+        <h3>선택 Device Fluctuation</h3>
+        <div id="chartSingleMeta" class="fluct-meta">리포트 조회 후 표시됩니다.</div>
+        <div id="chartSingle" class="chart-wrap"><div class="fluct-empty">데이터 없음</div></div>
+        <div id="chartSingleLegend" class="chart-legend"></div>
+      </section>
+      <section class="fluct-card">
+        <h3>전체 Device Fluctuation 비교</h3>
+        <div id="chartAllMeta" class="fluct-meta">같은 센싱 항목을 Device별로 비교합니다.</div>
+        <div id="chartAll" class="chart-wrap"><div class="fluct-empty">데이터 없음</div></div>
+        <div id="chartAllLegend" class="chart-legend"></div>
+      </section>
+    </div>
+  </div>
+
+  <div class="tablebox raw-tablebox">
+    <div class="table-title" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
+      <span>Device별 Raw History (CMD 동일 소스) <span id="rawCount" class="pill"></span></span>
+      <div class="raw-tools">
+        <select id="rawDeviceFilter" onchange="renderRawFiltered()">
+          <option value="__ALL__">전체 Device</option>
+        </select>
+        <div id="rawMultiFilter" class="multi-filter">
+          <button id="rawMultiFilterBtn" type="button" class="multi-filter-btn" onclick="toggleRawMultiFilter(event)">전체 Event</button>
+          <div class="multi-filter-menu" onclick="event.stopPropagation()">
+            <label><input type="checkbox" class="raw-type" value="illuminance" onchange="rawTypeChanged()"> 조도</label>
+            <label><input type="checkbox" class="raw-type" value="temperature" onchange="rawTypeChanged()"> 온도</label>
+            <label><input type="checkbox" class="raw-type" value="humidity" onchange="rawTypeChanged()"> 습도</label>
+            <label><input type="checkbox" class="raw-type" value="presence" onchange="rawTypeChanged()"> 재실</label>
+            <label><input type="checkbox" class="raw-type" value="absence" onchange="rawTypeChanged()"> 퇴실</label>
+            <label><input type="checkbox" class="raw-type" value="other" onchange="rawTypeChanged()"> 기타 Event</label>
+            <div class="multi-filter-actions">
+              <button type="button" class="ghost" onclick="setRawTypes(['presence','absence'])">재실+퇴실</button>
+              <button type="button" class="ghost" onclick="setRawTypes([])">전체</button>
+            </div>
+          </div>
+        </div>
+        <a class="btn ghost" href="/api/export_raw.csv" data-export="/api/export_raw.csv">Raw CSV</a>
+      </div>
+    </div>
+
+    <div id="rawConsoleBox" class="raw-console-box">
+      <div class="raw-console-head">
+        <div>
+          <div id="rawConsoleTitle" class="raw-console-title">Raw History</div>
+          <div id="rawConsoleMeta" class="raw-console-meta">리포트 조회 후 표시됩니다.</div>
+        </div>
+      </div>
+      <div class="raw-scroll">
+        <table class="raw-console">
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Component</th>
+              <th>Capability</th>
+              <th>Attribute</th>
+              <th>Value</th>
+              <th>집계</th>
+            </tr>
+          </thead>
+          <tbody id="rawRows">
+            <tr><td colspan="6" style="text-align:center;color:#aaa">Raw Data 없음</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+ </main>
+</div>
+
+<div id="extraModal" class="extra-modal" onclick="if(event.target===this)closeReportExtraEditor()">
+  <div class="extra-panel">
+    <div class="extra-head">
+      <h2>Report HTML 추가자료 편집</h2>
+      <button type="button" class="ghost" onclick="closeReportExtraEditor()">닫기</button>
+    </div>
+    <div class="extra-body">
+      <div class="extra-row">
+        <label style="display:flex;align-items:center;gap:7px;font-weight:700;color:#344054">
+          <input id="extraEnabled" type="checkbox" style="width:auto"> Report HTML에 추가자료 포함
+        </label>
+        <label>제목</label>
+        <input id="extraTitle" class="extra-title" type="text" value="추가 자료">
+      </div>
+      <div class="extra-help">
+        아래 영역은 직접 수정할 수 있습니다. 표를 추가하거나 기존 HTML 파일을 불러와 다시 편집할 수 있으며,
+        캡처 이미지는 여러 장 추가/삭제하고 캡션을 수정할 수 있습니다.
+      </div>
+      <div class="extra-editor-tools">
+        <button type="button" class="ghost" onclick="insertExtraHeading()">소제목 추가</button>
+        <button type="button" class="ghost" onclick="insertExtraTable()">표 추가</button>
+        <button type="button" class="ghost" onclick="$('extraHtmlFile').click()">HTML 파일 불러오기</button>
+        <button type="button" class="ghost" onclick="$('extraImageFile').click()">캡처/이미지 추가</button>
+        <button type="button" class="ghost" onclick="clearExtraEditor()">내용 지우기</button>
+        <input id="extraHtmlFile" type="file" accept=".html,.htm,text/html" style="display:none" onchange="loadExtraHtmlFile(this.files)">
+        <input id="extraImageFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none" onchange="addExtraImages(this.files)">
+      </div>
+      <div id="extraEditor" class="extra-editor" contenteditable="true"></div>
+      <div class="extra-help">첨부 이미지</div>
+      <div id="extraImages" class="extra-images"></div>
+    </div>
+    <div class="extra-foot">
+      <button type="button" class="ghost" onclick="closeReportExtraEditor()">취소</button>
+      <button id="extraSaveBtn" type="button" class="primary" onclick="saveReportExtra()">저장</button>
+    </div>
+  </div>
+</div>
+
+<div id="cameraConfigModal" class="extra-modal" onclick="if(event.target===this)closeCameraConfig()">
+  <div class="extra-panel camera-panel">
+    <div class="extra-head">
+      <h2>Room별 카메라 연동 설정</h2>
+      <button type="button" class="ghost" onclick="closeCameraConfig()">닫기</button>
+    </div>
+    <div class="extra-body">
+      <div id="cameraConfigRoom" class="extra-help">Room을 선택하세요.</div>
+      <div id="cameraCurrentLink" class="extra-help" style="font-weight:700;color:#344054">현재 연동: 확인 중...</div>
+      <div class="camera-config-grid">
+        <div class="field" style="min-width:0"><label>기준 카메라 Device</label><select id="cameraDeviceSelect"><option value="">카메라 선택</option></select></div>
+        <div class="field" style="min-width:0"><label>감지 Event 기준</label>
+          <select id="cameraEventMode">
+            <option value="auto">자동 (Camera person/personDisappear 우선 → Motion)</option>
+            <option value="person">Person / Human</option>
+            <option value="presence">Presence / Occupancy</option>
+            <option value="motion">Motion active</option>
+          </select>
+        </div>
+        <div class="field" style="min-width:0"><label>최소 무활동 (분)</label><input id="cameraMinGap" type="number" min="30" max="720" step="30" value="120"></div>
+      </div>
+      <div class="camera-tolerance-grid">
+        <div class="field" style="min-width:0">
+          <label for="cameraEntryBefore">입실 감지 전 허용 (초)</label>
+          <input id="cameraEntryBefore" type="number" min="0" max="600" step="1" value="60" required aria-describedby="cameraCrosscheckHelp">
+        </div>
+        <div class="field" style="min-width:0">
+          <label for="cameraEntryAfter">입실 감지 후 허용 (초)</label>
+          <input id="cameraEntryAfter" type="number" min="0" max="600" step="1" value="60" required aria-describedby="cameraCrosscheckHelp">
+        </div>
+      </div>
+      <div id="cameraCrosscheckHelp" class="extra-help">매일 같은 시간대 및 실제 퇴실·입실 직접 입력 분석에서 카메라 재실 구간이나 입실 시각 전후의 허용 시간에 들어오는 Present를 정탐으로 집계합니다.</div>
+      <div class="extra-help">
+        자동 분석은 기준 야간시간과 가장 크게 겹치는 Camera 퇴실→입실 구간을 찾습니다.\n        cameraEvent personDisappear를 마지막 실제 퇴실, 다음 person을 최초 실제 입실로 사용하며 motion inactive/active는 보조 검증합니다.
+        기준 카메라는 재실센서 오탐 Device 집계에서 제외됩니다.
+      </div>
+    </div>
+    <div class="extra-foot">
+      <button id="cameraUnlinkBtn" type="button" class="ghost" onclick="unlinkCameraConfig()" disabled>카메라 연동 해제</button>
+      <button type="button" class="ghost" onclick="closeCameraConfig()">취소</button>
+      <button id="cameraConfigSaveBtn" type="button" class="primary" onclick="saveCameraConfig()">연동 저장</button>
+    </div>
+  </div>
+</div>
+
+<div id="cameraHistoryModal" class="extra-modal" onclick="if(event.target===this)closeCameraHistory()">
+  <div class="extra-panel camera-panel">
+    <div class="extra-head">
+      <h2>카메라 Event 기록 확인</h2>
+      <button type="button" class="ghost" onclick="closeCameraHistory()">닫기</button>
+    </div>
+    <div class="extra-body">
+      <div id="cameraHistoryMeta" class="extra-help">조회 중...</div>
+      <div class="camera-history-scroll">
+        <table>
+          <thead><tr><th>Time</th><th>판정 Event</th><th>Capability</th><th>Attribute</th><th>Value</th><th>시간 적용</th></tr></thead>
+          <tbody id="cameraHistoryRows"><tr><td colspan="6" style="text-align:center">데이터 없음</td></tr></tbody>
+        </table>
+      </div>
+      <div class="extra-help">퇴실 또는 입실 적용을 누르면 무인시간 오탐 분석의 직접 입력에 반영합니다.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);let inventory=null, selectedRoomId="", rawData=[], rawRequestSeq=0, reportUiSeq=0, autoReportTimer=null;
+const DASHBOARD_VIEW_KEY="smartthings_sensor_dashboard_view_v166";
+
+function saveDashboardView(){
+  try{
+    const state={
+      locationId:$("location")?.value||"",
+      roomId:selectedRoomId||"",
+      start:$("start")?.value||"",
+      limit:$("limit")?.value||"",
+      idleLastExit:$("idleLastExit")?.value||"",
+      idleFirstEntry:$("idleFirstEntry")?.value||"",
+      idleMode:$("idleMode").value,
+      idleRangeMode:$("idleRangeMode").value,
+      idleRangeStart:$("idleRangeStart").value,
+      idleRangeEnd:$("idleRangeEnd").value,
+      idleDailyStart:$("idleDailyStart").value,
+      idleDailyEnd:$("idleDailyEnd").value,
+      idleView
+    };
+    localStorage.setItem(DASHBOARD_VIEW_KEY,JSON.stringify(state));
+  }catch(e){}
+}
+
+function loadDashboardView(){
+  try{
+    const raw=localStorage.getItem(DASHBOARD_VIEW_KEY);
+    return raw?JSON.parse(raw):null;
+  }catch(e){
+    return null;
+  }
+}
+
+function isBrowserReload(){
+  try{
+    const nav=performance.getEntriesByType("navigation");
+    if(nav&&nav.length)return nav[0].type==="reload";
+    return performance.navigation&&performance.navigation.type===1;
+  }catch(e){
+    return false;
+  }
+}
+
+function esc(s){return String(s??"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[m]))}
+function localDT(d){const x=new Date(d.getTime()-d.getTimezoneOffset()*60000);return x.toISOString().slice(0,16)}
+function updateTestPeriod(){
+  const out=$("testPeriodText");
+  if(!out)return;
+  const sv=$("start")?.value||"";
+  const ev=$("end")?.value||"";
+  if(!sv||!ev){
+    out.textContent="테스트기간 -";
+    return;
+  }
+  const s=new Date(sv);
+  const e=new Date(ev);
+  const ms=e.getTime()-s.getTime();
+  if(!Number.isFinite(ms)||ms<=0){
+    out.textContent="테스트기간 -";
+    return;
+  }
+  const days=ms/86400000;
+  out.textContent=`테스트기간 ${days.toFixed(1)}일`;
+}
+function setRange(back){
+  const e=new Date();
+  e.setSeconds(0,0);
+  const s=new Date(e);
+  s.setDate(e.getDate()-back);
+  if(back===0){s.setHours(0,0,0,0)}
+  $("start").value=localDT(s);
+  $("end").value=localDT(e);
+  updateTestPeriod();
+}
+setRange(0);
+function msg(t,type="info"){$("message").innerHTML=t?`<div class="msg ${type}">${esc(t)}</div>`:""}function busy(x){$("connect").disabled=x;$("autoLogin").disabled=x;$("logoutBtn").disabled=x;$("run").disabled=x}
+async function getJSON(url){let r;try{r=await fetch(url,{cache:"no-store"})}catch(e){throw new Error("Python 서버 연결이 끊겼습니다.")}let j={};try{j=await r.json()}catch(e){throw new Error("서버 응답 해석 실패")}if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);return j}
+async function status(){
+  try{
+    const s=await getJSON("/api/status");
+    $("status").innerHTML=`<span id="serverPill" class="pill good">서버 연결</span><span class="pill good">CLI 정상</span><span class="pill">앱 v${esc(s.appVersion)}</span><span class="pill">CLI ${esc(s.cliVersion||"-")}</span><span class="pill">${esc(s.cliPath||"-")}</span><span class="pill">${s.inventoryLoaded?"장소/장치 로드됨":"목록 미로드"}</span>`;
+  }catch(e){
+    const old=$("status").innerHTML;
+    if(old){
+      $("status").innerHTML=old.replace('id="serverPill" class="pill good">서버 연결','id="serverPill" class="pill">서버 확인중');
+    }
+  }
+}
+function scheduleAutoReport(){
+  if(autoReportTimer) clearTimeout(autoReportTimer);
+  autoReportTimer=setTimeout(()=>{
+    autoReportTimer=null;
+    startReport();
+  },250);
+}
+
+function locationChanged(autoReport=false){
+  if(!inventory)return;
+
+  const lid=$("location").value;
+  const rooms=inventory.rooms.filter(r=>r.locationId===lid);
+  const box=$("roomList");
+  box.innerHTML="";
+
+  rooms.forEach((r,i)=>{
+    const b=document.createElement("button");
+    b.type="button";
+    b.className="room-btn"+(i===0?" active":"");
+    b.dataset.id=r.roomId;
+    b.innerHTML=`${esc(r.name)} <span class="room-count">${r.deviceCount}</span>`;
+    b.onclick=()=>selectRoom(r.roomId,b,r.name,true);
+    box.appendChild(b);
+  });
+
+  if(rooms.length){
+    selectedRoomId=rooms[0].roomId;
+    $("pageTitle").textContent=rooms[0].name;
+    $("pageSub").textContent=$("location").selectedOptions[0].text+" · 센서 리포트";
+
+    // Only a real user Location change triggers an immediate report.
+    // Initial login inventory loading calls locationChanged(false).
+    if(autoReport){
+      saveDashboardView();
+      scheduleAutoReport();
+    }
+  }else{
+    selectedRoomId="";
+    $("pageTitle").textContent="Room 없음";
+    $("pageSub").textContent="선택한 장소에 Room이 없습니다.";
+  }
+  if(!idleReportIsSelected())resetIdleAnalysisForReport(null);
+}
+
+function selectRoom(id,btn,name,autoReport=true){
+  selectedRoomId=id;
+  if(!idleReportIsSelected())resetIdleAnalysisForReport(null);
+  document.querySelectorAll(".room-btn").forEach(x=>x.classList.remove("active"));
+  btn.classList.add("active");
+  $("pageTitle").textContent=name;
+  $("pageSub").textContent=$("location").selectedOptions[0].text+" · 센서 리포트";
+
+  saveDashboardView();
+
+  if(autoReport){
+    scheduleAutoReport();
+  }
+}
+async function applyInventory(newInventory, loginLabel){
+  inventory=newInventory;
+
+  const loc=$("location");
+  loc.innerHTML="";
+  inventory.locations.forEach(x=>{
+    const o=document.createElement("option");
+    o.value=x.locationId;
+    o.textContent=`${x.name} · Room ${x.roomCount} · 장치 ${x.deviceCount}`;
+    loc.appendChild(o);
+  });
+  loc.disabled=!inventory.locations.length;
+
+  locationChanged(false);
+  msg(`${loginLabel} 완료 · 장소 ${inventory.locations.length}개 / Room ${inventory.rooms.length}개 / 장치 ${inventory.devices.length}개 자동 로드 완료`,"info");
+  await status();
+}
+
+async function connect(){
+  busy(true);
+  msg("Samsung Account 로그인을 시작합니다. 브라우저 인증을 완료하세요.","info");
+
+  try{
+    // Fresh login: CLI session is cleared, then SmartThings CLI starts Samsung Account OAuth.
+    const newInventory=await getJSON("/api/connect?auth=fresh");
+    await applyInventory(newInventory,"Samsung Account 로그인");
+  }catch(e){
+    msg("Samsung Account 로그인/연결 실패: "+e.message,"err");
+  }finally{
+    busy(false);
+  }
+}
+
+async function autoLoginConnect(){
+  busy(true);
+  msg("기존 SmartThings CLI 인증 세션으로 자동 연결합니다.","info");
+
+  try{
+    // Reuse the already-authorized CLI session; no forced logout/auth flow.
+    const newInventory=await getJSON("/api/connect?auth=session");
+    await applyInventory(newInventory,"자동로그인");
+  }catch(e){
+    msg("자동로그인 실패 · 인증 세션이 없으면 [연결 / 로그인]으로 Samsung Account 로그인을 진행하세요: "+e.message,"warn");
+  }finally{
+    busy(false);
+  }
+}
+
+async function logoutSmartThings(){
+  busy(true);
+  msg("로그아웃 중입니다. CLI 세션과 Dashboard 캐시를 초기화합니다.","info");
+
+  try{
+    // 1) SmartThings CLI session + dashboard cache clear
+    await getJSON("/api/logout");
+
+    // 2) Reset browser dashboard state
+    inventory=null;
+    selectedRoomId="";
+    rawData=[];
+    lastReportResult=null;
+    fluctuationData=null;
+    updateChartZoomControls(null);
+    ++chartRequestSeq;
+    resetIdleAnalysisForReport(null);
+
+    const loc=$("location");
+    loc.innerHTML='<option value="">Samsung Account 로그인 중...</option>';
+    loc.disabled=true;
+
+    $("roomList").innerHTML="";
+    $("pageTitle").textContent="계정 전환";
+    $("pageSub").textContent="Samsung Account 로그인 창에서 사용할 계정으로 로그인하세요.";
+
+    $("summary").style.display="none";
+    $("deviceGrid").innerHTML='<div class="empty">Samsung Account 로그인 완료 후 장소/Room을 자동으로 다시 불러옵니다.</div>';
+    $("dailyRows").innerHTML='<tr><td colspan="9" style="text-align:center">데이터 없음</td></tr>';
+
+    if($("rawRows")){
+      $("rawRows").innerHTML='<tr><td colspan="6" style="text-align:center;color:#aaa">새 계정 로그인 후 Raw Data가 표시됩니다.</td></tr>';
+    }
+    if($("rawCount")) $("rawCount").textContent="";
+    if($("rawConsoleTitle")) $("rawConsoleTitle").textContent="Raw History";
+    if($("rawConsoleMeta")) $("rawConsoleMeta").textContent="계정 전환 중";
+
+    if($("chartSingle")) $("chartSingle").innerHTML='<div class="fluct-empty">새 계정 로그인 후 표시됩니다.</div>';
+    if($("chartAll")) $("chartAll").innerHTML='<div class="fluct-empty">새 계정 로그인 후 표시됩니다.</div>';
+    if($("chartSingleLegend")) $("chartSingleLegend").innerHTML="";
+    if($("chartAllLegend")) $("chartAllLegend").innerHTML="";
+
+    $("status").innerHTML=`<span class="pill">CLI 로그아웃 완료</span><span class="pill">Samsung Account 로그인 대기</span><span class="pill">앱 v1.6.6</span>`;
+
+    // 3) Immediately start a fresh SmartThings/Samsung Account authorization flow.
+    // load_inventory(force_login=True) performs CLI logout once more safely,
+    // then the first API command causes SmartThings CLI to open Samsung Account OAuth.
+    msg("CLI 로그아웃 완료 · Samsung Account 로그인을 시작합니다. 브라우저 인증을 완료하세요.","info");
+
+    const newInventory=await getJSON("/api/connect?auth=fresh");
+    await applyInventory(newInventory,"새 Samsung Account 로그인");
+
+  }catch(e){
+    // Logout itself may have succeeded even if the user cancels the new login.
+    msg("CLI/Dashboard 로그아웃은 완료되었습니다. Samsung Account 로그인은 완료되지 않았습니다: "+e.message,"warn");
+    $("status").innerHTML=`<span class="pill">로그아웃됨</span><span class="pill">로그인 필요</span><span class="pill">앱 v1.6.6</span>`;
+    $("pageTitle").textContent="로그인 필요";
+    $("pageSub").textContent="상단의 [연결 / 로그인]을 눌러 Samsung Account 로그인을 다시 시작하세요.";
+  }finally{
+    busy(false);
+  }
+}
+function toggleRawMultiFilter(ev){
+  ev?.stopPropagation();
+  $("rawMultiFilter").classList.toggle("open");
+}
+document.addEventListener("click",()=>{const box=$("rawMultiFilter");if(box)box.classList.remove("open")});
+function getRawTypes(){return [...document.querySelectorAll(".raw-type:checked")].map(x=>x.value)}
+function rawTypeLabel(types){
+  if(!types.length)return "전체 Event";
+  const names={illuminance:"조도",temperature:"온도",humidity:"습도",presence:"재실",absence:"퇴실",other:"기타 Event"};
+  if(types.length===2&&types.includes("presence")&&types.includes("absence"))return "재실 + 퇴실";
+  return types.map(x=>names[x]||x).join(" + ");
+}
+function updateRawTypeButton(){const types=getRawTypes();$("rawMultiFilterBtn").textContent=rawTypeLabel(types)}
+function rawTypeChanged(){updateRawTypeButton();renderRawFiltered()}
+function setRawTypes(types){document.querySelectorAll(".raw-type").forEach(x=>x.checked=types.includes(x.value));updateRawTypeButton();renderRawFiltered()}
+
+
+let lastReportResult=null;
+let chartRequestSeq=0;
+let fluctuationData=null;
+const chartColors=["#1d4ed8","#b91c1c","#047857","#6d28d9","#b45309","#0e7490","#be123c","#4338ca","#4d7c0f","#9e268b","#0f766e","#c2410c"];
+const chartLeft=64,chartRight=40;
+let chartDrawFrame=0;
+const chartTimestamp=new Intl.DateTimeFormat("ko-KR",{
+  year:"numeric",month:"2-digit",day:"2-digit",
+  hour:"2-digit",minute:"2-digit",second:"2-digit",
+  hourCycle:"h23",timeZone:"Asia/Seoul"
+});
+
+function chartMetricInfo(metric){
+  return {
+    illuminance:{mode:"illuminance",label:"조도",unit:"lx"},
+    temperature:{mode:"temperature",label:"온도",unit:"°C"},
+    humidity:{mode:"humidity",label:"습도",unit:"%"},
+    presence:{mode:"presence",label:"재실",unit:""},
+    absence:{mode:"absence",label:"퇴실",unit:""},
+    presence_absence:{mode:"presence_absence",label:"재실/퇴실",unit:""}
+  }[metric]||{mode:"illuminance",label:"조도",unit:"lx"};
+}
+
+function isPresenceMetric(metric){
+  return metric==="presence"||metric==="absence"||metric==="presence_absence";
+}
+
+function rawNumericValue(row,metric){
+  if(isPresenceMetric(metric)){
+    const cap=String(row.capability||"").trim();
+    const attr=String(row.attribute||"").trim();
+    const v=String(row.value||"").toLowerCase().replaceAll('"',"").trim();
+    const compact=v.replace(/[\s_\-]+/g,"");
+
+    // Presence sensor
+    if(v==="present") return 1;
+    if(v==="not present"||v==="not_present"||v==="notpresent") return 0;
+
+    // Motion sensor
+    if(cap==="motionSensor" && attr==="motion"){
+      if(compact==="active") return 1;
+      if(compact==="inactive") return 0;
+    }
+
+    // IP Camera person state
+    if(cap==="cameraEvent" && attr==="event"){
+      if(["person","persondetected","human","humandetected"].includes(compact)) return 1;
+      if(["persondisappear","persondisappeared","personnotdetected","humandisappear","humandisappeared","humannotdetected"].includes(compact)) return 0;
+    }
+    return null;
+  }
+  const n=parseFloat(String(row.value??"").replace(/[^0-9+\-.eE]/g,""));
+  return Number.isFinite(n)?n:null;
+}
+
+function rawChartEventLabel(row,metric){
+  if(!isPresenceMetric(metric))return "";
+  const cap=String(row.capability||"").trim();
+  const attr=String(row.attribute||"").trim();
+  const v=String(row.value||"").toLowerCase().replaceAll('"',"").trim();
+  const compact=v.replace(/[\s_\-]+/g,"");
+
+  if(cap==="cameraEvent" && attr==="event"){
+    if(["person","persondetected","human","humandetected"].includes(compact))return "재실 · person";
+    if(["persondisappear","persondisappeared","personnotdetected","humandisappear","humandisappeared","humannotdetected"].includes(compact))return "퇴실 · personDisappear";
+  }
+  if(cap==="motionSensor" && attr==="motion"){
+    if(compact==="active")return "재실 · motion active";
+    if(compact==="inactive")return "퇴실 · motion inactive";
+  }
+  if(v==="present")return "재실 · Present";
+  if(v==="not present"||v==="not_present"||v==="notpresent")return "퇴실 · Not Present";
+  return "";
+}
+
+function parseChartTime(s){
+  const t=Date.parse(String(s||"").replace(" ","T")+"+09:00");
+  return Number.isFinite(t)?t:null;
+}
+
+function formatChartTooltipTime(t){
+  const parts=chartTimestamp.formatToParts(t);
+  const get=type=>parts.find(x=>x.type===type)?.value||"";
+  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
+}
+
+function chartTimeAxis(first,last,plotWidth,exactBounds){
+  const day=86400000,kstOffset=9*3600000;
+  const span=last-first;
+  const pad=exactBounds?0:Math.max(500,(10000-span)/2,span*0.015);
+  const interval=(span+2*pad)/Math.max(2,Math.min(20,Math.floor(plotWidth/78)));
+  const stepSeconds=[1,2,5,10,15,20,30,60,120,180,300,600,900,1200,1800,3600,7200,10800,14400,21600,28800,43200,86400,172800,259200,604800,1209600,2592000,5184000,7776000,15552000,31536000];
+  const step=1000*(stepSeconds.find(seconds=>seconds*1000>=interval)||Math.ceil(interval/day)*86400);
+  const start=exactBounds?first:Math.floor((first-pad+kstOffset)/step)*step-kstOffset;
+  const end=exactBounds?last:Math.ceil((last+pad+kstOffset)/step)*step-kstOffset;
+  const firstTick=Math.ceil((start+kstOffset)/step)*step-kstOffset;
+  const firstDate=formatChartTooltipTime(start).slice(0,10),lastDate=formatChartTooltipTime(end).slice(0,10);
+  const showDates=firstDate!==lastDate,dayTicks=step>=day;
+  const showYear=firstDate.slice(0,4)!==lastDate.slice(0,4);
+  const labelEvery=Math.max(1,Math.ceil(64*(end-start)/(plotWidth*step)));
+  const ticks=[];
+  for(let time=firstTick;time<=end;time+=step){
+    const tick={time};
+    if(ticks.length%labelEvery===0){
+      const stamp=formatChartTooltipTime(time),date=stamp.slice(showYear?0:5,10);
+      tick.label=dayTicks?date:stamp.slice(11,step<60000?19:16);
+      if(showDates&&!dayTicks)tick.date=date;
+    }
+    ticks.push(tick);
+  }
+  return {start,end,ticks,step,showDates:showDates&&!dayTicks};
+}
+
+function chartTooltipValue(metric,v){
+  if(isPresenceMetric(metric))return v===1?"재실":"퇴실";
+  return `${v.toLocaleString("ko-KR",{maximumSignificantDigits:15})} ${chartMetricInfo(metric).unit}`;
+}
+
+function firstChartItemAt(rows,value,key){
+  let low=0,high=rows.length;
+  while(low<high){
+    const middle=(low+high)>>>1;
+    if(rows[middle][key]<value)low=middle+1;
+    else high=middle;
+  }
+  return low;
+}
+
+function chartStateIntervals(points){
+  const states=new Map(),intervals=[];
+  for(const point of points){
+    const previous=states.get(point.source);
+    if(previous?.v===point.v)continue;
+    if(previous&&previous.t<point.t){
+      intervals.push({start:previous.t,end:point.t,v:previous.v});
+    }
+    states.set(point.source,point);
+  }
+  return intervals;
+}
+
+function renderFluctuationChart(target,legend,series,metric,axis,W,zoomed){
+  if(!series.length){
+    target.innerHTML='<div class="fluct-empty">해당 조건의 Raw Data가 없습니다.</div>';
+    legend.innerHTML="";
+    return;
+  }
+
+  const eventsOnly=isPresenceMetric(metric);
+  const {label,unit}=chartMetricInfo(metric);
+  let minV=Infinity,maxV=-Infinity;
+  for(const item of series){
+    minV=Math.min(minV,item.minV);
+    maxV=Math.max(maxV,item.maxV);
+  }
+  if(eventsOnly){minV=-0.14;maxV=1.14;}
+  else{
+    const pad=minV===maxV?Math.max(1,Math.abs(minV)*0.05):(maxV-minV)*0.08;
+    minV=(metric==="illuminance"||metric==="humidity")&&minV>=0?Math.max(0,minV-pad):minV-pad;
+    maxV+=pad;
+  }
+
+  const H=332,L=chartLeft,R=W-chartRight,T=22,B=H-(axis.showDates?54:42);
+  const x=time=>L+(time-axis.start)/(axis.end-axis.start)*(R-L);
+  const y=value=>T+(maxV-value)/(maxV-minV)*(B-T);
+  const clipId=target.id+"PlotClip";
+  const plotRect=`x="${L}" y="${T}" width="${R-L}" height="${B-T}"`;
+  const line=(cls,x1,y1,x2,y2)=>`<line class="${cls}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"/>`;
+  const text=(cls,xx,yy,anchor,value)=>`<text class="chart-label ${cls}" x="${xx}" y="${yy}" text-anchor="${anchor}">${esc(value)}</text>`;
+  let svg=`<svg class="fluct-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)} 시간 그래프"><defs><clipPath id="${clipId}"><rect ${plotRect}/></clipPath></defs><rect class="chart-plot" ${plotRect}/>`;
+  const values=eventsOnly?[1,0]:Array.from({length:5},(_,i)=>maxV-(maxV-minV)*i/4);
+  const precision=Math.max(0,Math.min(10,1-Math.floor(Math.log10((maxV-minV)/4))));
+  const numberLabel=new Intl.NumberFormat("ko-KR",{maximumFractionDigits:precision});
+  for(const value of values){
+    const yy=y(value);
+    svg+=line("chart-grid",L,yy,R,yy);
+    svg+=text("",L-8,yy+4,"end",eventsOnly?(value===1?"재실":"퇴실"):numberLabel.format(value));
+  }
+  for(const tick of axis.ticks){
+    const xx=x(tick.time);
+    const minor=tick.time+axis.step/2;
+    if(axis.step>=2000&&minor<axis.end)svg+=line("chart-grid-minor",x(minor),T,x(minor),B);
+    svg+=line("chart-grid",xx,T,xx,B);
+    if(tick.label)svg+=text("chart-time",xx,B+17,"middle",tick.label);
+    if(tick.date)svg+=text("chart-date",xx,B+30,"middle",tick.date);
+  }
+  svg+=line("chart-axis",L,B,R,B)+line("chart-axis",L,T,L,B);
+  svg+=text("chart-axis-title",L,T-6,"start",unit?`${label} (${unit})`:"감지 이벤트");
+  svg+=text("chart-axis-title",(L+R)/2,H-6,"middle","시간 (KST)");
+
+  const positions=new Map();
+  for(const {name,color,points,intervals} of series){
+    const from=firstChartItemAt(points,axis.start,"t");
+    const to=firstChartItemAt(points,axis.end+1,"t");
+    if(!eventsOnly&&points.length>1){
+      const connected=points.slice(Math.max(0,from-1),to+1);
+      const coordinates=connected.map(p=>`${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
+      if(connected.length>1)svg+=`<polyline class="chart-line" clip-path="url(#${clipId})" stroke="${color}" points="${coordinates}"/>`;
+    }
+    if(eventsOnly&&zoomed){
+      for(const span of intervals){
+        const start=Math.max(span.start,axis.start),end=Math.min(span.end,axis.end);
+        if(start>=end)continue;
+        svg+=`<line class="chart-state-line" x1="${x(start)}" y1="${y(span.v)}" x2="${x(end)}" y2="${y(span.v)}" stroke="${color}"/>`;
+      }
+    }
+    for(const point of points.slice(from,to)){
+      const key=`${point.t}/${point.v}`;
+      let group=positions.get(key);
+      if(!group){
+        group={t:point.t,v:point.v,x:x(point.t),y:y(point.v),color,draw:false,records:[]};
+        positions.set(key,group);
+      }
+      group.draw ||= eventsOnly||to-from<=120;
+      group.records.push({name,label:point.label});
+    }
+  }
+  const groups=[...positions.values()].sort((a,b)=>a.x-b.x);
+  for(const group of groups){
+    if(!group.draw)continue;
+    const repeated=group.records.length>1;
+    svg+=`<circle class="chart-dot" cx="${group.x}" cy="${group.y}" r="${repeated?5:4}" fill="${group.color}"/>`;
+    if(repeated)svg+=`<circle class="chart-overlap" cx="${group.x}" cy="${group.y}" r="6"/>`;
+  }
+
+  target.innerHTML=svg+'</svg><div class="chart-tooltip" hidden></div>';
+  bindChartTooltip(target,groups,metric);
+  legend.innerHTML=series.map(s=>`<span class="legend-item${eventsOnly?" legend-event":""}" style="color:${s.color}"><span class="legend-swatch"></span>${esc(s.name)} (${s.points.length})</span>`).join("");
+}
+
+function bindChartTooltip(target,groups,metric){
+  const svg=target.querySelector("svg"),tooltip=target.querySelector(".chart-tooltip");
+  let shown=null;
+  const inspect=event=>{
+    const rect=svg.getBoundingClientRect();
+    const x=event.clientX-rect.left,y=event.clientY-rect.top,radius=12;
+    let nearest=null,distance=radius**2;
+    for(let i=firstChartItemAt(groups,x-radius,"x");i<groups.length&&groups[i].x<=x+radius;i++){
+      const group=groups[i];
+      const candidate=(x-group.x)**2+(y-group.y)**2;
+      if(candidate<=distance){nearest=group;distance=candidate;}
+    }
+    tooltip.hidden=!nearest;
+    if(!nearest)return;
+    if(nearest!==shown){
+      const time=formatChartTooltipTime(nearest.t),value=chartTooltipValue(metric,nearest.v);
+      const records=nearest.records.slice(0,8).map(row=>`<div><span class="tt-device">${esc(row.name)}</span> · ${esc(row.label||value)}</div>`).join("");
+      const remaining=nearest.records.length-8;
+      tooltip.innerHTML=`<div class="tt-time">${esc(time)} KST</div>${records}${remaining>0?`<div>외 ${remaining}건</div>`:""}`;
+      shown=nearest;
+    }
+    tooltip.style.left=`${Math.max(0,Math.min(x+12,rect.width-tooltip.offsetWidth))}px`;
+    tooltip.style.top=`${y+12+tooltip.offsetHeight<=rect.height?y+12:Math.max(0,y-tooltip.offsetHeight-12)}px`;
+  };
+  svg.addEventListener("pointermove",inspect);
+  svg.addEventListener("pointerdown",inspect);
+  svg.addEventListener("pointerleave",()=>{tooltip.hidden=true;});
+}
+
+function drawFluctuationCharts(){
+  const data=fluctuationData;
+  if(!data)return;
+  const single=$("chartSingle"),all=$("chartAll");
+  const widths=[single.clientWidth,all.clientWidth];
+  const sameWidths=data.widths?.every((width,index)=>width===widths[index]);
+  if(widths.some(width=>width<=chartLeft+chartRight)||(sameWidths&&data.renderedZoom===data.zoom))return;
+  const plotWidth=Math.min(...widths)-chartLeft-chartRight;
+  if(!sameWidths&&data.series.length){
+    const previous=data.zoom&&data.baseAxis;
+    data.baseAxis=previous
+      ? chartTimeAxis(previous.start,previous.end,plotWidth,true)
+      : chartTimeAxis(data.first,data.last,plotWidth,data.useReportRange);
+  }
+  data.widths=widths;
+  data.renderedZoom=data.zoom;
+  const axis=data.zoom?chartTimeAxis(data.zoom.start,data.zoom.end,plotWidth,true):data.baseAxis;
+  renderFluctuationChart(single,$("chartSingleLegend"),data.selected,data.metric,axis,widths[0],Boolean(data.zoom));
+  renderFluctuationChart(all,$("chartAllLegend"),data.series,data.metric,axis,widths[1],Boolean(data.zoom));
+  updateChartZoomControls(data.zoom);
+}
+
+function updateChartZoomControls(range){
+  $("chartResetZoom").disabled=!range;
+  const label=$("chartZoomRange");
+  label.hidden=!range;
+  label.textContent=range?`${formatChartTooltipTime(range.start)} ~ ${formatChartTooltipTime(range.end)} KST`:"";
+}
+
+function resetChartZoom(){
+  if(!fluctuationData?.zoom)return;
+  fluctuationData.zoom=null;
+  drawFluctuationCharts();
+}
+
+function zoomFluctuationChart(event){
+  const data=fluctuationData,base=data?.baseAxis;
+  if(!base||!event.deltaY||event.ctrlKey||event.metaKey)return;
+  const plot=event.currentTarget.querySelector(".chart-plot");
+  if(!plot)return;
+  const rect=plot.getBoundingClientRect();
+  if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)return;
+
+  const range=data.zoom||base;
+  const currentSpan=range.end-range.start,totalSpan=base.end-base.start;
+  const delta=event.deltaY*(event.deltaMode===1?32:event.deltaMode===2?160:1);
+  const factor=Math.exp(Math.max(-240,Math.min(240,delta))*0.0025);
+  const span=Math.round(Math.min(totalSpan,Math.max(Math.min(5000,totalSpan),currentSpan*factor)));
+  if(span===currentSpan)return;
+
+  event.preventDefault();
+  const position=(event.clientX-rect.left)/rect.width;
+  const start=Math.max(base.start,Math.min(base.end-span,Math.round(range.start+position*(currentSpan-span))));
+  data.zoom=span===totalSpan?null:{start,end:start+span};
+  if(!chartDrawFrame){
+    chartDrawFrame=requestAnimationFrame(()=>{
+      chartDrawFrame=0;
+      drawFluctuationCharts();
+    });
+  }
+}
+
+async function refreshFluctuationCharts(){
+  if(!lastReportResult)return;
+  const metric=$("chartMetric").value||"illuminance";
+  const devId=$("chartDevice").value||"";
+  const report=lastReportResult;
+  const eventsOnly=isPresenceMetric(metric);
+  const seq=++chartRequestSeq;
+  const info=chartMetricInfo(metric);
+  $("chartSingleMeta").textContent=`${info.label} Raw History 불러오는 중…`;
+  $("chartAllMeta").textContent=`전체 Device ${info.label} 비교 불러오는 중…`;
+
+  try{
+    const modes=eventsOnly?"presence,absence":metric;
+    const q=new URLSearchParams({deviceId:"__ALL__",modes,jobId:report.jobId||""});
+    const all=await getJSON("/api/raw?"+q);
+    if(seq!==chartRequestSeq)return;
+
+    const devLabel=$("chartDevice").selectedOptions[0]?.textContent||devId;
+    const byDevice=new Map();
+    let first=Infinity,last=-Infinity;
+    for(const r of all.rows||[]){
+      const v=rawNumericValue(r,metric),t=parseChartTime(r.time);
+      if(v===null||t===null)continue;
+      const key=String(r.deviceId||r.device||"Device");
+      if(!byDevice.has(key)){
+        byDevice.set(key,{name:r.device||key,color:chartColors[byDevice.size%chartColors.length],points:[],intervals:[],minV:Infinity,maxV:-Infinity});
+      }
+      const item=byDevice.get(key);
+      const source=eventsOnly?JSON.stringify([r.component||"main",r.capability,r.attribute]):"";
+      item.points.push({t,v,source,label:rawChartEventLabel(r,metric)});
+      item.minV=Math.min(item.minV,v);
+      item.maxV=Math.max(item.maxV,v);
+      first=Math.min(first,t);
+      last=Math.max(last,t);
+    }
+    const showState=value=>metric==="presence_absence"||value===Number(metric==="presence");
+    const series=[];
+    let count=0;
+    for(const item of byDevice.values()){
+      item.points.sort((a,b)=>a.t-b.t);
+      if(eventsOnly){
+        item.intervals=chartStateIntervals(item.points).filter(span=>showState(span.v));
+        item.points=item.points.filter(point=>showState(point.v));
+      }
+      if(!item.points.length)continue;
+      series.push(item);
+      count+=item.points.length;
+    }
+    const selected=byDevice.get(devId);
+    const reportStart=parseChartTime(report.startDate),reportEnd=parseChartTime(report.endDate);
+    const useReportRange=eventsOnly&&reportStart!==null&&reportEnd!==null&&reportStart<reportEnd;
+    const previous=fluctuationData;
+    const preserveZoom=series.length&&previous?.report===report&&(previous.metric===metric||(eventsOnly&&isPresenceMetric(previous.metric)));
+    fluctuationData={
+      series,selected:selected?.points.length?[{...selected,name:devLabel}]:[],metric,useReportRange,report,
+      first:useReportRange?reportStart:first,last:useReportRange?reportEnd:last,
+      zoom:preserveZoom?previous.zoom:null,baseAxis:preserveZoom?previous.baseAxis:null
+    };
+    drawFluctuationCharts();
+    $("chartSingleMeta").textContent=`${devLabel||"Device"} · ${info.label} · ${selected?.points.length||0}건`;
+    const noHumidity=metric==="humidity"?devicesWithoutHumidityHistory(report,byDevice):[];
+    const missing=noHumidity.length?` · 이 기간 습도 기록 없음 ${noHumidity.join(", ")}`:"";
+    $("chartAllMeta").textContent=`${info.label} · ${series.length}개 Device · ${count}건${missing}`;
+
+  }catch(e){
+    if(seq!==chartRequestSeq)return;
+    fluctuationData=null;
+    updateChartZoomControls(null);
+    for(const kind of ["Single","All"]){
+      $("chart"+kind).innerHTML=`<div class="fluct-empty">${esc(e.message)}</div>`;
+      $("chart"+kind+"Legend").innerHTML="";
+      $("chart"+kind+"Meta").textContent=`${info.label} 기록 조회 실패`;
+    }
+  }
+}
+
+function devicesWithoutHumidityHistory(report,byDevice){
+  const humidityIds=new Set((inventory?.devices||[])
+    .filter(device=>(device.components||[]).some(component=>(component.capabilities||[])
+      .some(capability=>capability.id==="relativeHumidityMeasurement")))
+    .map(device=>device.deviceId));
+  return (report.devices||[])
+    .filter(device=>humidityIds.has(device.deviceId)&&!byDevice.has(device.deviceId))
+    .map(device=>device.label||device.deviceId);
+}
+
+async function postJSON(url,data){
+  let r;
+  try{
+    r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),cache:"no-store"});
+  }catch(e){throw new Error("Python 서버 연결이 끊겼습니다.")}
+  let j={};try{j=await r.json()}catch(e){throw new Error("서버 응답 해석 실패")}
+  if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);
+  return j;
+}
+
+function currentCameraParams(){
+  return {
+    location:$('location')?.value||'',
+    room:selectedRoomId||'',
+    reportStart:lastReportResult?.startDate||$('start')?.value||'',
+    reportEnd:lastReportResult?.endDate||$('end')?.value||'',
+    limit:String(lastReportResult?.limitPerDevice||$('limit')?.value||1000)
+  };
+}
+
+async function openCameraConfig(){
+  const x=currentCameraParams();
+  if(!x.location||!x.room){msg("먼저 Location과 Room을 선택하세요.","warn");return;}
+  try{
+    const q=new URLSearchParams({location:x.location,room:x.room});
+    const r=await getJSON('/api/camera-config?'+q);
+    $('cameraConfigRoom').textContent=`${r.locationName||''} · ${r.roomName||''}`;
+    const sel=$('cameraDeviceSelect');
+    sel.innerHTML='<option value="">카메라 선택</option>'+(r.devices||[]).map(d=>`<option value="${esc(d.deviceId)}">${esc(d.label)}${d.type?` · ${esc(d.type)}`:''}</option>`).join('');
+    const currentId=r.config?.cameraDeviceId||'';
+    sel.value=currentId;
+    const currentDevice=(r.devices||[]).find(d=>d.deviceId===currentId);
+    $('cameraCurrentLink').textContent=currentId
+      ? `현재 연동: ${currentDevice?.label||currentId}`
+      : '현재 연동: 없음';
+    $('cameraUnlinkBtn').disabled=!currentId;
+    $('cameraEventMode').value=r.config?.eventMode||'auto';
+    $('cameraMinGap').value=String(r.config?.minGapMinutes||120);
+    const before=$('cameraEntryBefore'),after=$('cameraEntryAfter');
+    before.value=r.config?.entryBeforeSeconds??before.defaultValue;
+    after.value=r.config?.entryAfterSeconds??after.defaultValue;
+    $('cameraConfigModal').style.display='flex';
+  }catch(e){msg("카메라 연동 설정 불러오기 실패: "+e.message,"err");}
+}
+function closeCameraConfig(){$('cameraConfigModal').style.display='none';}
+
+async function unlinkCameraConfig(){
+  const x=currentCameraParams();
+  const current=$('cameraCurrentLink')?.textContent||'현재 연동 카메라';
+  if($('cameraUnlinkBtn')?.disabled)return;
+  if(!confirm(`${current}\n\n이 Room의 카메라 연동을 해제하시겠습니까?`))return;
+
+  const btn=$('cameraUnlinkBtn');
+  const saveBtn=$('cameraConfigSaveBtn');
+  btn.disabled=true;
+  saveBtn.disabled=true;
+  try{
+    await postJSON('/api/camera-config',{
+      locationId:x.location,
+      roomId:x.room,
+      cameraDeviceId:'',
+      eventMode:'auto',
+      minGapMinutes:Number($('cameraMinGap').value||120),
+      searchMarginMinutes:360
+    });
+    $('cameraDeviceSelect').value='';
+    $('cameraCurrentLink').textContent='현재 연동: 없음';
+    closeCameraConfig();
+    clearIdleResults();
+    msg('카메라 연동을 해제했습니다. 이 Room의 카메라 자동 무인시간 분석은 연동 전까지 사용되지 않습니다.',"info");
+  }catch(e){
+    msg("카메라 연동 해제 실패: "+e.message,"err");
+    btn.disabled=false;
+  }finally{
+    saveBtn.disabled=false;
+  }
+}
+
+async function saveCameraConfig(){
+  const x=currentCameraParams();
+  const selectedCamera=$('cameraDeviceSelect').value||'';
+  if(!selectedCamera){
+    msg("연동할 카메라를 선택하세요. 기존 연동을 해제하려면 [카메라 연동 해제]를 누르세요.","warn");
+    return;
+  }
+  const before=$('cameraEntryBefore'),after=$('cameraEntryAfter');
+  if(!before.reportValidity()||!after.reportValidity())return;
+  const btn=$('cameraConfigSaveBtn');btn.disabled=true;
+  try{
+    const r=await postJSON('/api/camera-config',{
+      locationId:x.location,roomId:x.room,
+      cameraDeviceId:selectedCamera,
+      eventMode:$('cameraEventMode').value||'auto',
+      minGapMinutes:Number($('cameraMinGap').value||120),
+      entryBeforeSeconds:before.valueAsNumber,
+      entryAfterSeconds:after.valueAsNumber,
+      searchMarginMinutes:360
+    });
+    closeCameraConfig();
+    clearIdleResults();
+    const name=(r.devices||[]).find(d=>d.deviceId===r.config?.cameraDeviceId)?.label||'';
+    msg(`카메라 연동 저장 완료 · ${name||r.config?.cameraDeviceId||'-'}`,"info");
+  }catch(e){msg("카메라 연동 저장 실패: "+e.message,"err");}
+  finally{btn.disabled=false;}
+}
+
+function applyCameraTime(targetId,timeText){
+  const el=$(targetId);
+  if(!el)return;
+  $("idleMode").value="manual";
+  el.value=String(timeText||"").replace(" ","T").slice(0,16);
+  updateIdleForm();
+  msg(`${targetId==='idleLastExit'?'마지막 실제 퇴실':'최초 실제 입실'}에 ${timeText} 적용`,"info");
+}
+
+async function openCameraHistory(){
+  if(!idleReportIsSelected()){msg("선택한 Room의 리포트를 먼저 조회하세요.","warn");return;}
+  const x=currentCameraParams();
+  try{
+    const q=new URLSearchParams({location:x.location,room:x.room,reportStart:x.reportStart,reportEnd:x.reportEnd,limit:x.limit});
+    const r=await getJSON('/api/camera-events?'+q);
+    $('cameraHistoryMeta').textContent=`${r.camera} · ${r.familyLabel} 기준 · ${r.count}건 (현재 History cache)`;
+    $('cameraHistoryRows').innerHTML=(r.rows||[]).map(e=>`<tr>
+      <td>${esc(e.time)}</td>
+      <td class="${e.positive?'camera-positive':'camera-negative'}">${e.positive?'감지':'해제'}</td>
+      <td>${esc(e.capability)}</td><td>${esc(e.attribute)}</td><td>${esc(e.value)}</td>
+      <td>${e.family==='person'
+        ? (e.positive
+            ? `<button type="button" class="ghost" onclick="applyCameraTime('idleFirstEntry','${esc(e.time)}')">입실 적용</button>`
+            : `<button type="button" class="ghost" onclick="applyCameraTime('idleLastExit','${esc(e.time)}')">퇴실 적용</button>`)
+        : (e.family==='motion' ? esc(e.role||'-') : (e.positive?'입실 후보':'퇴실 후보'))}</td>
+    </tr>`).join('')||'<tr><td colspan="6" style="text-align:center">인식 가능한 카메라 Event 없음</td></tr>';
+    $('cameraHistoryModal').style.display='flex';
+  }catch(e){msg("카메라 기록 확인 실패: "+e.message,"err");}
+}
+function closeCameraHistory(){$('cameraHistoryModal').style.display='none';}
+
+let idleResult=null;
+let idleView="period";
+let idleAnalysisSeq=0;
+const idleFormFields=["idleMode","idleRangeMode","idleRangeStart","idleRangeEnd","idleDailyStart","idleDailyEnd","idleLastExit","idleFirstEntry"];
+
+function formatIdleDuration(seconds){
+  const total=Math.max(0,Math.round(Number(seconds)||0));
+  if(!total)return "0분";
+  if(total<60)return `${total}초`;
+  const hours=Math.floor(total/3600);
+  const minutes=Math.floor((total%3600)/60);
+  return [hours?`${hours}시간`:"",minutes?`${minutes}분`:""].filter(Boolean).join(" ");
+}
+
+function idleDateText(value){
+  return String(value||"").replace("T"," ");
+}
+
+function idleReportIsSelected(){
+  return lastReportResult?.selectedRoomId===selectedRoomId &&
+    lastReportResult?.selectedLocationId===$("location").value;
+}
+
+function idleFormHint(){
+  if(!idleReportIsSelected())return "선택한 Room의 리포트를 먼저 조회하세요.";
+  if($("idleMode").value==="manual"){
+    return "실제 퇴실·입실 시각을 입력하면 연속 무인구간 한 건으로 집계합니다.";
+  }
+  const rangeNote=$("idleRangeMode").value==="custom"?"기간 시작일과 종료일을 모두 포함합니다. ":"";
+  return rangeNote+($("idleMode").value==="camera"
+    ? "기준 시간대와 겹치는 카메라 퇴실·입실 구간을 날짜별로 찾습니다."
+    : "자정을 넘는 무인시간은 무인 시작일에 합산합니다.");
+}
+
+function clearIdleResults(message){
+  idleAnalysisSeq++;
+  idleResult=null;
+  $("idleResults").hidden=true;
+  $("idleDetailBox").open=false;
+  $("idleAnalyzeBtn").disabled=!idleReportIsSelected();
+  $("idleHint").textContent=message||idleFormHint();
+}
+
+function updateIdleForm(){
+  const mode=$("idleMode").value;
+  $("idleManualFields").hidden=mode!=="manual";
+  $("idleScheduleFields").hidden=mode==="manual";
+  const custom=$("idleRangeMode").value==="custom";
+  $("idleCustomRange").hidden=!custom;
+  if(custom&&idleReportIsSelected())defaultIdleCustomDates(lastReportResult);
+  $("idleDailyStartLabel").textContent=mode==="camera"?"기준 시작 시간":"매일 무인 시작";
+  $("idleDailyEndLabel").textContent=mode==="camera"?"기준 종료 시간":"매일 무인 종료";
+  clearIdleResults();
+  saveDashboardView();
+}
+
+function defaultIdleCustomDates(r){
+  if(!$("idleRangeStart").value)$("idleRangeStart").value=r.startDate.slice(0,10);
+  if(!$("idleRangeEnd").value)$("idleRangeEnd").value=r.endDate.slice(0,10);
+}
+
+function resetIdleAnalysisForReport(r){
+  $("idleReportRange").textContent=r
+    ? `리포트 조회 ${idleDateText(r.startDate)} ~ ${idleDateText(r.endDate)}`
+    : "리포트 조회 후 사용";
+  if(r){
+    for(const id of ["idleLastExit","idleFirstEntry"]){
+      $(id).min=r.startDate;
+      $(id).max=r.endDate;
+    }
+    for(const id of ["idleRangeStart","idleRangeEnd"]){
+      $(id).min=r.startDate.slice(0,10);
+      $(id).max=r.endDate.slice(0,10);
+    }
+    if($("idleRangeMode").value==="custom")defaultIdleCustomDates(r);
+  }
+  clearIdleResults();
+}
+
+function idleAnalysisOptions(report){
+  if(!idleReportIsSelected()){
+    throw new Error("선택한 Room의 리포트를 먼저 조회하세요.");
+  }
+  const mode=$("idleMode").value;
+  const manual=mode==="manual";
+  const params={idleMode:mode};
+  if(!manual){
+    params.dailyStart=$("idleDailyStart").value;
+    params.dailyEnd=$("idleDailyEnd").value;
+    if(!params.dailyStart||!params.dailyEnd)throw new Error("매일 적용할 시작과 종료 시간을 입력하세요.");
+  }
+
+  if(manual||$("idleRangeMode").value==="custom"){
+    const start=$(manual?"idleLastExit":"idleRangeStart").value;
+    const end=$(manual?"idleFirstEntry":"idleRangeEnd").value;
+    if(!start||!end){
+      throw new Error(manual?"실제 퇴실·입실 일시를 모두 입력하세요.":"기간 시작일과 종료일을 모두 입력하세요.");
+    }
+    if(manual?end<=start:end<start){
+      throw new Error(manual?"입실 일시는 퇴실 일시보다 이후여야 합니다.":"종료일은 시작일과 같거나 이후여야 합니다.");
+    }
+    const first=manual?report.startDate:report.startDate.slice(0,10);
+    const last=manual?report.endDate:report.endDate.slice(0,10);
+    if(start<first||end>last){
+      throw new Error("분석 기간은 상단 리포트 조회 범위 안에 있어야 합니다.");
+    }
+    params.analysisStart=start;
+    params.analysisEnd=end;
+  }
+  return params;
+}
+
+function idleDayRows(result){
+  return [...result.daily,...(result.unresolved||[])].sort((a,b)=>a.date.localeCompare(b.date));
+}
+
+function showIdleView(view,day){
+  idleView=view;
+  if(day)$("idleDay").value=day;
+  renderIdleResults();
+  if(day)$("idleDayView").focus();
+  saveDashboardView();
+}
+
+function renderIdleResults(){
+  if(!idleResult)return;
+  const r=idleResult;
+  const byDay=idleView==="day";
+  $("idleDayView").setAttribute("aria-pressed",String(byDay));
+  $("idlePeriodView").setAttribute("aria-pressed",String(!byDay));
+  $("idleDayField").hidden=!byDay;
+  $("idleDaysSection").hidden=byDay;
+
+  const date=$("idleDay").value;
+  const day=byDay?r.daily.find(row=>row.date===date):null;
+  const shown=byDay?day:r;
+  $("idleSummaryScope").hidden=!shown;
+  $("idleSummary").hidden=!shown;
+  $("idleDevicesSection").hidden=!shown;
+  $("idleEventsSection").hidden=!shown;
+  if(!shown){
+    const unresolved=(r.unresolved||[]).find(row=>row.date===date);
+    $("idleHint").textContent=`${date} · 확인 필요 · ${unresolved?.reason||"집계된 무인구간이 없습니다."}`;
+    return;
+  }
+
+  const start=byDay?day.start:r.idleStart;
+  const end=byDay?day.end:r.idleEnd;
+  const camera=r.camera?.label||r.cameraVerification?.cameraLabel;
+  const cameraInfo=camera?` · 카메라 ${camera}`:"";
+  const pending=!byDay&&r.unresolvedCount?` · 확인 필요 ${r.unresolvedCount}일`:"";
+  $("idleHint").textContent=`${byDay?date+" · ":"기간 누적 · "}${idleDateText(start)} ~ ${idleDateText(end)}${cameraInfo}${pending} · ${r.rule}`;
+  $("idleDeviceTitle").textContent=byDay?`${date} Device별 결과`:"Device별 누적 결과";
+  const summary=shown.onlineSensorSummary;
+  $("idleSummaryScope").textContent=summary.deviceCount?"요약 · ONLINE 센서 기준":"요약 · 집계 대상 ONLINE 센서 없음";
+  const onlineRate=stats=>stats.deviceCount?`${stats.falseRatePct.toFixed(2)}%`:"-";
+  const cards=[
+    [byDay?"무인시간":"총 무인시간",formatIdleDuration(byDay?day.seconds:r.idleSeconds)],
+    ["오탐 Present",summary.presentEvents],
+    ["오탐 Episode",summary.episodes],
+    ["오탐 Device",`${summary.falseDeviceCount}/${summary.deviceCount}`],
+    ["오탐율",onlineRate(summary),r.falseRateRule]
+  ];
+  if(!byDay)cards.push(["오탐 구간",`${summary.falseWindowCount}/${r.windowCount}`]);
+  if(r.cameraVerification?.enabled)cards.push(["정탐 Present",summary.truePresentEvents]);
+  $("idleSummary").innerHTML=cards.map(([label,value,title])=>
+    `<div class="sumcard"${title?` title="${esc(title)}"`:""}><div class="k">${esc(label)}</div><div class="v">${esc(value)}</div></div>`
+  ).join("");
+
+  const verdictClass=row=>row.presentEvents?"idle-verdict-bad":"idle-verdict-ok";
+  const presentCount=row=>`<b>${row.presentEvents}</b>${r.cameraVerification?.enabled?`<div class="camera-source">정탐 ${row.truePresentEvents}</div>`:""}`;
+  if(!byDay){
+    $("idleDayRows").innerHTML=idleDayRows(r).map(row=>{
+      const dateButton=`<button class="idle-day-link" type="button" data-idle-day="${esc(row.date)}">${esc(row.date)}</button>`;
+      if(row.reason)return `<tr><td>${dateButton}</td><td colspan="7">${esc(row.reason)}</td><td class="idle-verdict-bad">확인 필요</td></tr>`;
+      const evidence=row.cameraLastDetection
+        ? `<div class="camera-source">카메라 ${esc(row.cameraLastDetection)} → ${esc(row.cameraFirstDetection)} · ${esc(row.cameraConfidence)}</div>`
+        : "";
+      const stats=row.onlineSensorSummary;
+      return `<tr><td>${dateButton}</td><td>${esc(row.start)} ~ ${esc(row.end)}${evidence}</td>
+        <td>${formatIdleDuration(row.seconds)}</td><td>${presentCount(stats)}</td><td>${stats.notPresentEvents}</td>
+        <td>${stats.episodes}</td><td>${stats.falseDeviceCount}</td><td>${onlineRate(stats)}</td>
+        <td class="${stats.deviceCount?verdictClass(stats):""}">${stats.deviceCount?esc(stats.verdict):"집계 대상 없음"}</td></tr>`;
+    }).join("");
+  }
+
+  $("idleDeviceRows").innerHTML=shown.devices.map(row=>
+    `<tr><td>${esc(row.room)}</td><td>${esc(row.device)}</td><td>${presentCount(row)}</td>
+      <td>${row.notPresentEvents}</td><td>${row.episodes}</td><td>${row.falseWindows}</td><td>${row.falseRatePct.toFixed(2)}%</td>
+      <td>${esc(row.firstFalse||"-")}</td><td>${esc(row.lastFalse||"-")}</td>
+      <td>${row.maxEpisodeSeconds?formatIdleDuration(row.maxEpisodeSeconds):"-"}</td>
+      <td class="${verdictClass(row)}">${esc(row.verdict)}</td></tr>`
+  ).join("")||'<tr><td colspan="11" style="text-align:center">분석 대상 Device 없음</td></tr>';
+
+  const events=byDay?r.falseEvents.filter(row=>row.scheduleDate===date):r.falseEvents;
+  $("idleEventCount").textContent=`${events.length}건`;
+  $("idleEventRows").innerHTML=events.map(row=>
+    `<tr><td>${esc(row.scheduleDate)}</td><td>${esc(row.time)}</td><td>${esc(row.device)}</td>
+      <td>${esc(row.capability)}</td><td>${esc(row.attribute)}</td><td>${esc(row.value)}</td>
+      <td class="idle-verdict-bad">오탐</td></tr>`
+  ).join("")||'<tr><td colspan="7" style="text-align:center">오탐 Present 기록 없음</td></tr>';
+}
+
+async function analyzeIdle(){
+  const report=lastReportResult;
+  let options;
+  try{
+    options=idleAnalysisOptions(report);
+  }catch(e){
+    $("idleHint").textContent=e.message;
+    return;
+  }
+
+  clearIdleResults("조회된 기록에서 무인시간 오탐을 분석하고 있습니다…");
+  const sequence=idleAnalysisSeq;
+  const button=$("idleAnalyzeBtn");
+  button.disabled=true;
+  try{
+    const params=new URLSearchParams({
+      location:report.selectedLocationId,room:report.selectedRoomId,
+      reportStart:report.startDate,reportEnd:report.endDate,limit:report.limitPerDevice,
+      ...options
+    });
+    const result=await getJSON("/api/idle-overview?"+params);
+    if(sequence!==idleAnalysisSeq||report!==lastReportResult||!idleReportIsSelected())return;
+    idleResult=result;
+    const daySelect=$("idleDay");
+    const previousDay=daySelect.value;
+    const dates=idleDayRows(result);
+    daySelect.innerHTML=dates.map(row=>
+      `<option value="${esc(row.date)}">${esc(row.date)}${row.reason?" · 확인 필요":""}</option>`
+    ).join("");
+    daySelect.value=dates.some(row=>row.date===previousDay)?previousDay:result.daily.at(-1)?.date||"";
+    if(options.idleMode==="manual")idleView="day";
+    $("idleResults").hidden=false;
+    renderIdleResults();
+    saveDashboardView();
+  }catch(e){
+    if(sequence===idleAnalysisSeq)$("idleHint").textContent=e.message;
+  }finally{
+    if(sequence===idleAnalysisSeq)button.disabled=!idleReportIsSelected();
+  }
+}
+
+async function fetchReportExtra(){
+  const r=await fetch("/api/report-extra",{cache:"no-store"});
+  const j=await r.json();
+  if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);
+  return j;
+}
+
+function renderExtraImages(){
+  const box=$("extraImages");
+  if(!box)return;
+  box.innerHTML=reportExtraImages.map((x,i)=>`
+    <div class="extra-image-item">
+      <img src="${x.dataUrl}" alt="${esc(x.caption||x.name||"첨부 이미지")}">
+      <input type="text" value="${esc(x.caption||"")}" placeholder="이미지 캡션"
+        oninput="reportExtraImages[${i}].caption=this.value">
+      <div class="extra-image-actions">
+        <button type="button" class="ghost" onclick="removeExtraImage(${i})">삭제</button>
+      </div>
+    </div>
+  `).join("")||'<div class="extra-help">첨부 이미지 없음</div>';
+}
+
+async function openReportExtraEditor(){
+  try{
+    const x=await fetchReportExtra();
+    $("extraEnabled").checked=!!x.enabled;
+    $("extraTitle").value=x.title||"추가 자료";
+    $("extraEditor").innerHTML=x.html||"";
+    reportExtraImages=Array.isArray(x.images)?x.images:[];
+    renderExtraImages();
+    $("extraModal").style.display="flex";
+  }catch(e){
+    msg("추가자료 불러오기 실패: "+e.message,"err");
+  }
+}
+
+function closeReportExtraEditor(){
+  $("extraModal").style.display="none";
+}
+
+function insertExtraHeading(){
+  const el=$("extraEditor");
+  el.focus();
+  document.execCommand("insertHTML",false,"<h3>소제목</h3><p>내용을 입력하세요.</p>");
+}
+
+function insertExtraTable(){
+  const el=$("extraEditor");
+  el.focus();
+  const html=`<h3>표 제목</h3>
+  <table>
+    <thead><tr><th>항목</th><th>내용</th><th>비고</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>내용 입력</td><td></td></tr>
+      <tr><td>2</td><td>내용 입력</td><td></td></tr>
+    </tbody>
+  </table><p><br></p>`;
+  document.execCommand("insertHTML",false,html);
+}
+
+function clearExtraEditor(){
+  if(confirm("편집 내용을 지울까요? 이미지 첨부는 유지됩니다.")){
+    $("extraEditor").innerHTML="";
+  }
+}
+
+async function loadExtraHtmlFile(files){
+  const f=files&&files[0];
+  if(!f)return;
+  try{
+    const txt=await f.text();
+    const doc=new DOMParser().parseFromString(txt,"text/html");
+    doc.querySelectorAll("script,iframe,object").forEach(x=>x.remove());
+    const body=doc.body?doc.body.innerHTML:txt;
+    $("extraEditor").innerHTML=body;
+  }catch(e){
+    msg("HTML 파일 불러오기 실패: "+e.message,"err");
+  }finally{
+    $("extraHtmlFile").value="";
+  }
+}
+
+async function addExtraImages(files){
+  const arr=Array.from(files||[]);
+  if(!arr.length)return;
+  const remaining=Math.max(0,8-reportExtraImages.length);
+  for(const f of arr.slice(0,remaining)){
+    if(!/^image\/(png|jpeg|webp|gif)$/i.test(f.type||""))continue;
+    if(f.size>8*1024*1024){
+      msg(`${f.name}: 8MB 이하 이미지로 사용하세요.`,"warn");
+      continue;
+    }
+    const dataUrl=await new Promise((resolve,reject)=>{
+      const fr=new FileReader();
+      fr.onload=()=>resolve(String(fr.result||""));
+      fr.onerror=()=>reject(fr.error||new Error("이미지 읽기 실패"));
+      fr.readAsDataURL(f);
+    });
+    reportExtraImages.push({name:f.name,caption:f.name,dataUrl});
+  }
+  renderExtraImages();
+  $("extraImageFile").value="";
+}
+
+function removeExtraImage(i){
+  reportExtraImages.splice(i,1);
+  renderExtraImages();
+}
+
+async function saveReportExtra(){
+  const btn=$("extraSaveBtn");
+  btn.disabled=true;
+  try{
+    const payload={
+      enabled:$("extraEnabled").checked,
+      title:$("extraTitle").value||"추가 자료",
+      html:$("extraEditor").innerHTML||"",
+      images:reportExtraImages
+    };
+    const r=await fetch("/api/report-extra",{
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload)
+    });
+    const j=await r.json();
+    if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);
+    reportExtraImages=Array.isArray(j.images)?j.images:[];
+    closeReportExtraEditor();
+    msg(`추가자료 저장 완료 · ${j.enabled?"Report HTML에 포함":"Report HTML에서 제외"} · 이미지 ${reportExtraImages.length}장`,"ok");
+  }catch(e){
+    msg("추가자료 저장 실패: "+e.message,"err");
+  }finally{
+    btn.disabled=false;
+  }
+}
+
+async function openReportHtml(){
+  if(!lastReportResult){
+    msg("먼저 리포트를 조회하세요.","warn");
+    return;
+  }
+
+  let options;
+  try{
+    options=idleAnalysisOptions(lastReportResult);
+    if(idleResult&&idleView==="day"){
+      const date=$("idleDay").value;
+      if(!idleResult.daily.some(row=>row.date===date)){
+        throw new Error("판정된 무인구간이 있는 기준일을 선택하세요.");
+      }
+      options.analysisDay=date;
+    }
+  }catch(e){
+    msg(e.message,"warn");
+    return;
+  }
+
+  const q=new URLSearchParams({
+    location:lastReportResult.selectedLocationId,
+    room:lastReportResult.selectedRoomId,
+    start:lastReportResult.startDate,
+    end:lastReportResult.endDate,
+    limit:lastReportResult.limitPerDevice,
+    ...options
+  });
+
+  const url="/api/report.html?"+q.toString();
+  const w=window.open(url,"_blank");
+  if(!w){
+    msg("팝업이 차단되었습니다. 이 사이트의 팝업을 허용해주세요.","warn");
+  }else{
+    msg("Report HTML을 열었습니다. 선택한 오탐 분석과 직전 동일기간 비교가 포함됩니다.","info");
+  }
+}
+
+function setupRawFilters(r){
+  const sel=$("rawDeviceFilter");
+  sel.innerHTML='<option value="__ALL__">전체 Device</option>';
+
+  (r.devices||[]).forEach(d=>{
+    const o=document.createElement("option");
+    o.value=d.deviceId;
+    o.textContent=d.label;
+    o.dataset.label=d.label;
+    sel.appendChild(o);
+  });
+
+  if((r.devices||[]).length){
+    sel.value=r.devices[0].deviceId;
+  }
+
+  $("rawCount").textContent=`전체 ${r.rawEventCount||0}건 · Device상한 ${r.limitPerDevice||5000}`;
+  updateRawTypeButton();
+  lastReportResult=r;
+  document.querySelectorAll("[data-export]").forEach(link=>{
+    link.href=link.dataset.export+"?"+new URLSearchParams({jobId:r.jobId});
+  });
+  renderRawFiltered();
+  const chartSel=$("chartDevice");
+  const oldChartDevice=chartSel.value;
+  chartSel.innerHTML="";
+  (r.devices||[]).forEach(d=>{
+    const o=document.createElement("option");
+    o.value=d.deviceId;
+    o.textContent=d.label;
+    chartSel.appendChild(o);
+  });
+  if(oldChartDevice && [...chartSel.options].some(o=>o.value===oldChartDevice))chartSel.value=oldChartDevice;
+  refreshFluctuationCharts();
+}
+
+async function renderRawFiltered(){
+  const sel=$("rawDeviceFilter");
+  const deviceId=sel?.value||"__ALL__";
+  const deviceLabel=deviceId==="__ALL__" ? "전체 Device" : (sel.selectedOptions[0]?.textContent||deviceId);
+  const types=getRawTypes();
+  const modeText=rawTypeLabel(types);
+
+  $("rawConsoleTitle").textContent=deviceLabel;
+  $("rawConsoleMeta").textContent=`${modeText} 불러오는 중…`;
+  $("rawRows").innerHTML='<tr><td colspan="6" style="text-align:center;color:#aaa">Raw History 조회 중…</td></tr>';
+
+  const seq=++rawRequestSeq;
+
+  try{
+    const q=new URLSearchParams({deviceId,modes:types.join(","),jobId:lastReportResult?.jobId||""});
+    const result=await getJSON("/api/raw?"+q);
+
+    if(seq!==rawRequestSeq) return;
+
+    rawData=result.rows||[];
+    $("rawConsoleMeta").textContent=`${result.count||0}건 표시 · ${modeText}`;
+
+    let prevDate="";
+    $("rawRows").innerHTML=rawData.map(x=>{
+      const dateOnly=(x.time||"").slice(0,10);
+      const cls=[];
+      if(prevDate && dateOnly!==prevDate) cls.push("day-break");
+      if(x.aggregate) cls.push("aggregate");
+      prevDate=dateOnly;
+
+      const valueText=x.unit ? `${x.value} ${x.unit}` : x.value;
+
+      return `<tr class="${cls.join(" ")}">
+        <td>${esc(x.time)}</td>
+        <td>${esc(x.component)}</td>
+        <td>${esc(x.capability)}</td>
+        <td>${esc(x.attribute)}</td>
+        <td class="value">${esc(valueText)}</td>
+        <td>${x.aggregate?"Y":""}</td>
+      </tr>`;
+    }).join("") || '<tr><td colspan="6" style="text-align:center;color:#aaa">조건에 해당하는 Raw Event가 없습니다.</td></tr>';
+
+  }catch(e){
+    if(seq!==rawRequestSeq) return;
+    $("rawConsoleMeta").textContent="Raw History 조회 오류";
+    $("rawRows").innerHTML=`<tr><td colspan="6" style="text-align:center;color:#f99">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function render(r){
+  const metrics=[
+    ["illuminance","조도 Report"],["temperature","온도 Report"],["humidity","습도 Report"],
+    ["presence_present","재실 Present"],["total","Total"]
+  ];
+  const metricCards=metrics.map(([key,label])=>{
+    const counts={ONLINE:0,OFFLINE:0,OTHER:0};
+    for(const device of r.devices){
+      const state=String(device.healthState||"UNKNOWN").toUpperCase();
+      const group=state==="ONLINE"||state==="OFFLINE"?state:"OTHER";
+      counts[group]+=Number(device.counts?.[key]||0);
+    }
+    const total=counts.ONLINE+counts.OFFLINE+counts.OTHER;
+    const other=counts.OTHER?` · Other ${counts.OTHER}`:"";
+    return `<div class="sumcard"><div class="k">${label}</div><div class="v">${total}</div>
+      <div class="sub"><span class="on">Online ${counts.ONLINE}</span> · <span class="off">Offline ${counts.OFFLINE}</span>${other}</div>
+      </div>`;
+  }).join("");
+  const off=Number(r.offlineDeviceCount||0);
+  const healthTotal=Number(r.healthDeviceCount||r.devices.length);
+  $("summary").style.display="grid";
+  $("summary").innerHTML=metricCards+`<div class="sumcard"><div class="k">Offline Device</div>
+    <div class="v ${off?'idle-verdict-bad':'idle-verdict-ok'}">${off}/${healthTotal}</div></div>`;
+
+$("deviceGrid").innerHTML=r.devices.map(d=>{const x=d.counts;const hs=String(d.healthState||"UNKNOWN").toUpperCase();const cls=hs==="OFFLINE"?"offline-device":(hs==="UNHEALTHY"?"unhealthy-device":"");const badge=hs==="OFFLINE"?'<span class="health-badge offline">OFFLINE</span>':(hs==="UNHEALTHY"?'<span class="health-badge unhealthy">UNHEALTHY</span>':"");return `<div class="device ${cls}"><div class="device-top"><div><div class="device-name-line"><div class="device-name">${esc(d.label)}</div>${badge}</div><div class="device-room">${esc(d.room)}</div></div><div class="total">Total ${x.total}</div></div><div class="metrics"><div class="metric"><div class="k">조도</div><div class="v">${x.illuminance}</div></div><div class="metric"><div class="k">온도</div><div class="v">${x.temperature}</div></div><div class="metric"><div class="k">습도</div><div class="v">${x.humidity}</div></div><div class="metric"><div class="k">재실</div><div class="v">${x.presence_total}</div></div></div><div class="presence">Present ${x.presence_present} · Not Present ${x.presence_not_present}</div></div>`}).join("")||'<div class="empty">해당 기간의 센싱 이벤트가 없습니다.</div>';
+let rows="";
+(r.devices||[]).forEach(d=>{
+  const x=d.counts;
+  rows+=`<tr>
+    <td>${esc(d.room)}</td>
+    <td>${esc(d.label)}</td>
+    <td>${x.illuminance}</td>
+    <td>${x.temperature}</td>
+    <td>${x.humidity}</td>
+    <td>${x.presence_present}</td>
+    <td>${x.presence_not_present}</td>
+    <td>${x.presence_total}</td>
+    <td><b>${x.total}</b></td>
+    <td class="${d.healthState==="OFFLINE"?"idle-verdict-bad":""}">${esc(d.healthState||"UNKNOWN")}</td>
+  </tr>`;
+});
+$("dailyRows").innerHTML=rows||'<tr><td colspan="10" style="text-align:center">데이터 없음</td></tr>';
+$("deviceTableRange").textContent=`${r.startDate} ~ ${r.endDate}`;
+setupRawFilters(r);
+resetIdleAnalysisForReport(r)}
+async function startReport(){
+  updateTestPeriod();
+  if(!$("location").value||!selectedRoomId){
+    msg("먼저 장소와 Room을 선택하세요.","warn");
+    return;
+  }
+
+  saveDashboardView();
+
+  const seq=++reportUiSeq;
+  const requestedRoom=selectedRoomId;
+  const requestedName=$("pageTitle").textContent||"선택 Room";
+
+  busy(true);
+  $("progressBox").style.display="block";
+  $("progressBar").style.width="3%";
+  msg(`${requestedName} 조회를 시작합니다.`,"info");
+
+  try{
+    const p=new URLSearchParams({
+      location:$("location").value,
+      room:requestedRoom,
+      start:$("start").value,
+      end:$("end").value,
+      limit:$("limit").value||"1000"
+    });
+
+    const j=await getJSON("/api/report/start?"+p);
+
+    // If the user already chose another Room while /start was running,
+    // this old job is ignored by the browser and superseded by the server.
+    if(seq!==reportUiSeq)return;
+
+    poll(j.jobId,seq,requestedRoom,requestedName,0);
+
+  }catch(e){
+    if(seq!==reportUiSeq)return;
+    busy(false);
+    $("progressBox").style.display="none";
+    msg(e.message,"err");
+  }
+}
+
+async function poll(id,seq,requestedRoom,requestedName,failCount=0){
+  if(seq!==reportUiSeq)return;
+
+  try{
+    const j=await getJSON("/api/report/job?id="+id);
+    if(seq!==reportUiSeq)return;
+
+    failCount=0;
+    const pct=j.total?Math.round(j.done/j.total*100):5;
+    $("progressBar").style.width=Math.max(5,pct)+"%";
+
+    if(j.status==="done"){
+      if(requestedRoom!==selectedRoomId)return;
+
+      render({...j.result,jobId:id});
+      busy(false);
+      $("progressBar").style.width="100%";
+
+      const modeText={
+        full:"전체 조회",
+        incremental:"증분 조회",
+        cache:"캐시 재집계"
+      }[j.result.queryMode]||"조회";
+
+      msg(`조회 완료 · ${modeText} · ${j.result.queryDetail||""} · ${j.result.devices.length}개 장치`,"info");
+      return;
+    }
+
+    if(j.status==="superseded"){
+      return;
+    }
+
+    if(j.status==="error"){
+      busy(false);
+      $("progressBox").style.display="none";
+      msg(j.error,"err");
+      return;
+    }
+
+    msg(j.message||`${requestedName} 조회 중`,"info");
+    setTimeout(()=>poll(id,seq,requestedRoom,requestedName,0),600);
+
+  }catch(e){
+    if(seq!==reportUiSeq)return;
+
+    const next=failCount+1;
+    if(next<=10){
+      msg(`Python 서버 응답이 일시적으로 없습니다. 자동 재시도 중 (${next}/10)…`,"warn");
+      setTimeout(()=>poll(id,seq,requestedRoom,requestedName,next),1000);
+      return;
+    }
+
+    busy(false);
+    $("progressBox").style.display="none";
+    msg("Python 서버 응답이 10회 연속 실패했습니다. 실행창을 확인하세요.","err");
+  }
+}
+
+async function restoreAfterBrowserRefresh(){
+  if(!isBrowserReload())return;
+
+  const saved=loadDashboardView();
+  if(!saved||!saved.locationId||!saved.roomId)return;
+
+  const now=new Date();
+  now.setSeconds(0,0);
+
+  if(saved.start)$("start").value=saved.start;
+  $("end").value=localDT(now);
+  updateTestPeriod();
+  if(saved.limit)$("limit").value=saved.limit;
+  if(saved.idleLastExit)$("idleLastExit").value=saved.idleLastExit;
+  if(saved.idleFirstEntry)$("idleFirstEntry").value=saved.idleFirstEntry;
+  const previousDailyStart=saved.scheduleStartDateTime?.slice(11,16)||saved.scheduleIdleStart;
+  const previousDailyEnd=saved.scheduleEndDateTime?.slice(11,16)||saved.scheduleIdleEnd;
+  $("idleMode").value=["schedule","camera","manual"].includes(saved.idleMode)?saved.idleMode:"schedule";
+  $("idleRangeMode").value=saved.idleRangeMode==="custom"?"custom":"report";
+  $("idleRangeStart").value=String(saved.idleRangeStart||"").slice(0,10);
+  $("idleRangeEnd").value=String(saved.idleRangeEnd||"").slice(0,10);
+  $("idleDailyStart").value=saved.idleDailyStart||previousDailyStart||"19:00";
+  $("idleDailyEnd").value=saved.idleDailyEnd||previousDailyEnd||"07:00";
+  idleView=saved.idleView==="day"?"day":"period";
+  updateIdleForm();
+
+  msg("브라우저 새로고침 감지 · 기존 Room을 복원하고 종료 일시를 현재 시각으로 갱신합니다.","info");
+
+  try{
+    let inv;
+    try{
+      // Fast path: reuse Location/Room/Device list already held by Python server.
+      inv=await getJSON("/api/inventory/current");
+    }catch(e){
+      // If Python was restarted too, reuse existing SmartThings CLI login session.
+      inv=await getJSON("/api/connect?auth=session");
+    }
+
+    await applyInventory(inv,"브라우저 새로고침 자동복원");
+
+    const loc=$("location");
+    if(Array.from(loc.options).some(o=>o.value===saved.locationId)){
+      loc.value=saved.locationId;
+      locationChanged(false);
+    }
+
+    let roomBtn=Array.from(document.querySelectorAll(".room-btn"))
+      .find(b=>b.dataset.id===saved.roomId);
+
+    if(roomBtn){
+      const room=inventory.rooms.find(r=>r.roomId===saved.roomId);
+      selectRoom(saved.roomId,roomBtn,room?room.name:roomBtn.textContent.trim(),false);
+    }
+
+    // Ensure end time is the actual refresh time after any inventory load delay.
+    const refreshedNow=new Date();
+    refreshedNow.setSeconds(0,0);
+    $("end").value=localDT(refreshedNow);
+    updateTestPeriod();
+
+    saveDashboardView();
+    msg(`브라우저 새로고침 완료 · 종료 일시 ${$("end").value} 기준으로 리포트를 갱신합니다.`,"info");
+
+    // Existing report/history cache decides whether this is cache or incremental.
+    startReport();
+
+  }catch(e){
+    msg("브라우저 새로고침 자동복원 실패: "+e.message+" · 필요 시 [자동로그인]을 눌러주세요.","warn");
+  }
+}
+
+async function heartbeat(){
+  try{
+    await getJSON("/api/health");
+    const p=$("serverPill");
+    if(p){p.className="pill good";p.textContent="서버 연결";}
+  }catch(e){
+    const p=$("serverPill");
+    if(p){p.className="pill";p.textContent="서버 재확인중";}
+  }
+}
+status();
+
+["start","end"].forEach(id=>{
+  const el=$(id);
+  if(el)el.addEventListener("change",updateTestPeriod);
+});
+
+["start","limit"].forEach(id=>$(id).addEventListener("change",saveDashboardView));
+idleFormFields.forEach(id=>$(id).addEventListener("change",updateIdleForm));
+const chartResizeObserver=new ResizeObserver(drawFluctuationCharts);
+["chartSingle","chartAll"].forEach(id=>{
+  const target=$(id);
+  chartResizeObserver.observe(target);
+  target.addEventListener("wheel",zoomFluctuationChart,{passive:false});
+});
+$("idleDayRows").addEventListener("click",event=>{
+  const button=event.target.closest("button[data-idle-day]");
+  if(button)showIdleView("day",button.dataset.idleDay);
+});
+
+updateTestPeriod();
+restoreAfterBrowserRefresh();
+setInterval(heartbeat,5000);
+</script></body></html>
+'''
+
+
+class Handler(BaseHTTPRequestHandler):
+    @staticmethod
+    def _idle_options(q: dict[str, list[str]]) -> IdleAnalysisOptions:
+        return IdleAnalysisOptions(
+            mode=q.get("idleMode", ["schedule"])[0],
+            start=q.get("analysisStart", [""])[0],
+            end=q.get("analysisEnd", [""])[0],
+            daily_start=q.get("dailyStart", ["19:00"])[0],
+            daily_end=q.get("dailyEnd", ["07:00"])[0],
+            day=q.get("analysisDay", [""])[0],
+        )
+
+    @staticmethod
+    def _schedule_args(q: dict[str, list[str]]) -> tuple:
+        start_s = q.get("scheduleStartDateTime", [""])[0]
+        end_s = q.get("scheduleEndDateTime", [""])[0]
+        if not start_s and not end_s:
+            return (
+                q.get("scheduleStart", ["19:00"])[0],
+                q.get("scheduleEnd", ["07:00"])[0],
+                q.get("applyStartDate", [""])[0],
+                q.get("applyEndDate", [""])[0],
+            )
+        try:
+            start = datetime.strptime(start_s, "%Y-%m-%dT%H:%M").replace(tzinfo=KST)
+            end = datetime.strptime(end_s, "%Y-%m-%dT%H:%M").replace(tzinfo=KST)
+        except ValueError as e:
+            raise DashboardError("무인 시작/종료 일시 형식을 확인하세요.") from e
+        if end <= start:
+            raise DashboardError("무인 종료 일시는 무인 시작 일시보다 이후여야 합니다.")
+        return (
+            start.strftime("%H:%M"), end.strftime("%H:%M"),
+            start.date().isoformat(), end.date().isoformat(), (start, end),
+        )
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def send_bytes(self, code: int, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_json(self, obj: Any, code: int = 200):
+        self.send_bytes(
+            code,
+            json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+            "application/json; charset=utf-8",
+        )
+
+    def do_GET(self):
+        p = urlparse(self.path)
+        q = parse_qs(p.query)
+        try:
+            if p.path == "/":
+                return self.send_bytes(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            if p.path == "/api/status":
+                return self.send_json(STATE.status())
+
+            if p.path == "/api/report-extra":
+                return self.send_json(STATE.load_report_extra())
+
+            if p.path == "/api/camera-config":
+                return self.send_json(STATE.get_camera_config(
+                    q.get("location", [""])[0],
+                    q.get("room", [""])[0],
+                ))
+
+            if p.path == "/api/camera-events":
+                return self.send_json(STATE.camera_events_for_room(
+                    q.get("location", [""])[0],
+                    q.get("room", [""])[0],
+                    q.get("reportStart", [""])[0],
+                    q.get("reportEnd", [""])[0],
+                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                ))
+
+            if p.path == "/api/inventory/current":
+                with STATE.lock:
+                    current_inventory = STATE.inventory
+                if current_inventory is None:
+                    raise DashboardError("현재 로드된 Location/Room/Device 목록이 없습니다.")
+                return self.send_json(current_inventory)
+
+            if p.path == "/api/health":
+                return self.send_json({
+                    "ok": True,
+                    "appVersion": APP_VERSION,
+                    "sourceHash": APP_SOURCE_HASH,
+                    "demo": STATE.demo,
+                    "time": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+                })
+            if p.path == "/api/connect":
+                auth_mode = q.get("auth", ["session"])[0]
+                return self.send_json(STATE.load_inventory(force_login=(auth_mode == "fresh")))
+
+            if p.path == "/api/logout":
+                return self.send_json(STATE.logout())
+            if p.path == "/api/report/start":
+                location_id = q.get("location", [""])[0]
+                room_id = q.get("room", ["__ALL__"])[0]
+                now = datetime.now(KST).replace(second=0, microsecond=0)
+                today_start = now.replace(hour=0, minute=0).strftime("%Y-%m-%dT%H:%M")
+                now_local = now.strftime("%Y-%m-%dT%H:%M")
+                start = q.get("start", [today_start])[0]
+                end = q.get("end", [now_local])[0]
+                try:
+                    limit = int(q.get("limit", [str(DEFAULT_LIMIT)])[0])
+                except ValueError:
+                    limit = DEFAULT_LIMIT
+                job_id = STATE.start_report_job(location_id, room_id, start, end, limit)
+                return self.send_json({"jobId": job_id})
+            if p.path == "/api/report/job":
+                job_id = q.get("id", [""])[0]
+                return self.send_json(STATE.job_status(job_id))
+            if p.path == "/api/idle-analysis":
+                return self.send_json(STATE.analyze_idle_false_alarms(
+                    q.get("location", [""])[0],
+                    q.get("room", [""])[0],
+                    q.get("reportStart", [""])[0],
+                    q.get("reportEnd", [""])[0],
+                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    q.get("idleStart", [""])[0],
+                    q.get("idleEnd", [""])[0],
+                ))
+
+            if p.path == "/api/idle-overview":
+                return self.send_json(STATE.analyze_idle_overview(
+                    q.get("location", [""])[0],
+                    q.get("room", [""])[0],
+                    q.get("reportStart", [""])[0],
+                    q.get("reportEnd", [""])[0],
+                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    self._idle_options(q),
+                    include_online_summary=True,
+                ))
+
+            if p.path == "/api/idle-schedule-analysis":
+                return self.send_json(STATE.analyze_idle_schedule(
+                    q.get("location", [""])[0],
+                    q.get("room", [""])[0],
+                    q.get("reportStart", [""])[0],
+                    q.get("reportEnd", [""])[0],
+                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    *self._schedule_args(q),
+                ))
+
+            if p.path == "/api/idle-camera-auto-analysis":
+                return self.send_json(STATE.analyze_idle_camera_auto(
+                    q.get("location", [""])[0],
+                    q.get("room", [""])[0],
+                    q.get("reportStart", [""])[0],
+                    q.get("reportEnd", [""])[0],
+                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    *self._schedule_args(q),
+                ))
+
+            if p.path == "/api/raw":
+                device_id = q.get("deviceId", ["__ALL__"])[0]
+                mode = q.get("mode", ["all"])[0]
+                modes_csv = q.get("modes", [""])[0]
+                modes = [x for x in modes_csv.split(",") if x]
+                rows = STATE.raw_rows_for_device(device_id, mode, modes, job_id=q.get("jobId", [""])[0])
+                return self.send_json({
+                    "count": len(rows),
+                    "rows": rows,
+                })
+
+            if p.path == "/api/report.html":
+                location_id = q.get("location", [""])[0]
+                room_id = q.get("room", [""])[0]
+                start_s = q.get("start", [""])[0]
+                end_s = q.get("end", [""])[0]
+                idle_start_s = q.get("idleStart", [""])[0]
+                idle_end_s = q.get("idleEnd", [""])[0]
+                try:
+                    limit = int(q.get("limit", [str(DEFAULT_LIMIT)])[0])
+                except ValueError:
+                    limit = DEFAULT_LIMIT
+
+                data, filename = STATE.generate_report_html(
+                    location_id,
+                    room_id,
+                    start_s,
+                    end_s,
+                    limit,
+                    idle_start_s,
+                    idle_end_s,
+                    idle_options=self._idle_options(q) if "idleMode" in q else None,
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+
+                # BaseHTTPRequestHandler encodes header values as latin-1.
+                # Korean Room names in filename can trigger UnicodeEncodeError.
+                # Use ASCII fallback + RFC 5987 UTF-8 filename*.
+                ascii_filename = "SmartThings_Report.html"
+                utf8_filename = quote(filename, safe="")
+                self.send_header(
+                    "Content-Disposition",
+                    f"inline; filename=\"{ascii_filename}\"; filename*=UTF-8''{utf8_filename}",
+                )
+
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+
+            if p.path == "/api/export.csv":
+                data = STATE.export_csv(q.get("jobId", [""])[0])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="smartthings_sensor_report.csv"')
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+
+            if p.path == "/api/export_raw.csv":
+                data = STATE.export_raw_csv(q.get("jobId", [""])[0])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="smartthings_raw_history.csv"')
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            if p.path == "/favicon.ico":
+                return self.send_bytes(204, b"", "image/x-icon")
+            return self.send_json({"error": "Not Found"}, 404)
+        except DashboardError as e:
+            return self.send_json({"error": str(e)}, 400)
+        except Exception as e:
+            log_error("HTTP handler", e)
+            return self.send_json({
+                "error": f"예상하지 못한 오류: {e}",
+                "log": str(ERROR_LOG),
+            }, 500)
+
+    def do_POST(self):
+        p = urlparse(self.path)
+        try:
+            if p.path == "/api/camera-config":
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 1_000_000:
+                    raise DashboardError("카메라 설정 데이터가 올바르지 않습니다.")
+                raw = self.rfile.read(length)
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except Exception as e:
+                    raise DashboardError("카메라 설정 JSON 형식 오류") from e
+                return self.send_json(STATE.save_camera_config(obj))
+
+            if p.path == "/api/report-extra":
+                try:
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                except ValueError:
+                    length = 0
+                if length <= 0:
+                    raise DashboardError("저장할 추가자료가 없습니다.")
+                if length > 80_000_000:
+                    raise DashboardError("추가자료 용량이 너무 큽니다.")
+                raw = self.rfile.read(length)
+                try:
+                    obj = json.loads(raw.decode("utf-8"))
+                except Exception as e:
+                    raise DashboardError("추가자료 JSON 형식 오류") from e
+                return self.send_json(STATE.save_report_extra(obj))
+            return self.send_json({"error": "Not Found"}, 404)
+        except DashboardError as e:
+            return self.send_json({"error": str(e)}, 400)
+        except Exception as e:
+            log_error("HTTP POST handler", e)
+            return self.send_json({
+                "error": f"예상하지 못한 오류: {e}",
+                "log": str(ERROR_LOG),
+            }, 500)
+
+
+def free_port(host: str, start: int) -> int:
+    import socket
+    for port in range(start, start + 20):
+        with socket.socket() as s:
+            try:
+                s.bind((host, port))
+                return port
+            except OSError:
+                pass
+    raise RuntimeError("빈 포트를 찾지 못했습니다.")
+
+
+STATE = State(False)
+
+
+def main():
+    global STATE
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--demo", action="store_true")
+    a = ap.parse_args()
+
+    STATE = State(a.demo)
+    port = a.port
+    try:
+        srv = ThreadingHTTPServer((a.host, port), Handler)
+    except OSError as e:
+        raise RuntimeError(
+            f"Port {port} is already in use. "
+            "Stop the existing SmartThings dashboard server before starting this one."
+        ) from e
+    url = f"http://{a.host}:{port}/"
+
+    print("=" * 72)
+    print(APP_TITLE, "v" + APP_VERSION)
+    print("URL:", url)
+    print("CLI:", STATE.cli or ("DEMO" if a.demo else "찾지 못함"))
+    print("오류 로그:", ERROR_LOG)
+    print("종료: Ctrl+C")
+    print("=" * 72)
+
+    if not a.no_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()
