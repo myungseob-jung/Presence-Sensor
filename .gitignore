@@ -1,5 +1,6 @@
 # Local SmartThings settings and report data
 /camera_room_map.json
+/idle_event_reviews.sqlite3*
 /report_extra.json
 /report_template.pptx
 /reports/

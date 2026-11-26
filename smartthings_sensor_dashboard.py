@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ import webbrowser
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,7 +43,14 @@ ERROR_LOG = BASE_DIR / "dashboard_error.log"
 REPORT_DIR = BASE_DIR / "reports"
 REPORT_EXTRA_FILE = BASE_DIR / "report_extra.json"
 CAMERA_MAP_FILE = BASE_DIR / "camera_room_map.json"
-DEFAULT_CAMERA_TOLERANCE_SECONDS = 60
+IDLE_REVIEW_DB = BASE_DIR / "idle_event_reviews.sqlite3"
+IDLE_REVIEW_SCHEMA = """
+CREATE TABLE IF NOT EXISTS idle_event_reviews (
+    event_id TEXT PRIMARY KEY,
+    decision TEXT NOT NULL CHECK (decision IN ('confirmed', 'excluded'))
+)
+"""
+DEFAULT_CAMERA_TOLERANCE_SECONDS = 120
 MAX_CAMERA_TOLERANCE_SECONDS = 600
 CAMERA_ENTRY_TOLERANCE_FIELDS = ("entryBeforeSeconds", "entryAfterSeconds")
 CAMERA_EXIT_TOLERANCE_FIELDS = ("exitBeforeSeconds", "exitAfterSeconds")
@@ -2114,10 +2123,46 @@ class State:
             raise DashboardError("무인시간 날짜/시간 형식을 확인하세요.") from e
 
     @staticmethod
+    def _load_idle_event_reviews() -> dict[str, str]:
+        if not IDLE_REVIEW_DB.exists():
+            return {}
+        try:
+            with closing(sqlite3.connect(IDLE_REVIEW_DB)) as db:
+                db.execute(IDLE_REVIEW_SCHEMA)
+                return dict(db.execute("SELECT event_id, decision FROM idle_event_reviews"))
+        except sqlite3.Error as e:
+            raise DashboardError("저장된 오탐 판정을 읽을 수 없습니다.") from e
+
+    @staticmethod
+    def save_idle_event_review(data: dict[str, Any]) -> dict[str, str]:
+        if not isinstance(data, dict):
+            raise DashboardError("오탐 판정의 저장 형식이 올바르지 않습니다.")
+        event_id = data.get("eventId")
+        decision = data.get("decision")
+        if not isinstance(event_id, str) or not re.fullmatch(r"[0-9a-f]{64}", event_id):
+            raise DashboardError("오탐 판정을 저장할 이벤트를 확인하세요.")
+        if decision not in ("confirmed", "excluded", "auto"):
+            raise DashboardError("오탐 확정, 오탐 제외 또는 자동 판정을 선택하세요.")
+        try:
+            with closing(sqlite3.connect(IDLE_REVIEW_DB)) as db, db:
+                db.execute(IDLE_REVIEW_SCHEMA)
+                if decision == "auto":
+                    db.execute("DELETE FROM idle_event_reviews WHERE event_id = ?", (event_id,))
+                else:
+                    db.execute(
+                        "INSERT INTO idle_event_reviews (event_id, decision) VALUES (?, ?) "
+                        "ON CONFLICT(event_id) DO UPDATE SET decision = excluded.decision",
+                        (event_id, decision),
+                    )
+        except sqlite3.Error as e:
+            raise DashboardError("오탐 판정을 PC에 저장할 수 없습니다.") from e
+        return {"eventId": event_id, "decision": decision}
+
+    @staticmethod
     def _idle_totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
         keys = (
             "presentEvents", "truePresentEvents", "pendingPresentEvents", "notPresentEvents",
-            "trueNotPresentEvents", "missedPresentEvents", "entryChecks", "episodes",
+            "trueNotPresentEvents", "missedPresentEvents", "entryChecks", "episodes", "excludedPresentEvents",
         )
         totals = {key: sum(row[key] for row in rows) for key in keys}
         false = totals["presentEvents"]
@@ -2135,7 +2180,7 @@ class State:
         return {
             **totals,
             "falsePresentEvents": false,
-            "sensorPresentEvents": false + true + pending,
+            "sensorPresentEvents": false + true + pending + totals["excludedPresentEvents"],
             "falseRatePct": round(false / denom * 100, 2) if denom else 0.0,
             "verdict": verdict,
         }
@@ -2232,9 +2277,11 @@ class State:
         } for window in windows]
         device_results = []
         false_events = []
+        excluded_events = []
         true_events = []
         pending_events = []
         missed_events = []
+        reviews = self._load_idle_event_reviews()
         online_ids = set()
         entry_checks = entry_checks or {}
         automatic_entries = automatic_entries or {}
@@ -2244,7 +2291,6 @@ class State:
         exit_before = timedelta(seconds=exit_tolerances.get("exitBeforeSeconds", 0))
         exit_after = timedelta(seconds=exit_tolerances.get("exitAfterSeconds", 0))
         has_entry_checks = any(entry_checks.values())
-        has_camera_exits = any(camera_exits.values())
 
         for device in devices:
             device_id = did(device)
@@ -2270,7 +2316,7 @@ class State:
             presence_events.sort(key=lambda event: event[0])
             times = [event[0] for event in presence_events]
             present_times = [dt for dt, present, _ in presence_events if present] if has_entry_checks else []
-            not_present_times = [dt for dt, present, _ in presence_events if not present] if has_camera_exits else []
+            not_present_times = [dt for dt, present, _ in presence_events if not present]
             matched_not_present = set()
             oldest_retained = None
             if has_entry_checks and len(history) >= limit:
@@ -2291,6 +2337,7 @@ class State:
                     else:
                         end = bisect_left(times, entry_window.scope_end)
                 false_count = true_count = pending_count = not_present_count = episode_count = 0
+                excluded_count = 0
                 first_false = last_false = ""
                 episode_start = None
                 max_episode = 0.0
@@ -2339,6 +2386,20 @@ class State:
                             pending_events.append(row)
                             continue
                         if verdict == "오탐":
+                            identity = (
+                                device_id, dt.isoformat(timespec="microseconds"),
+                                str(event.get("component") or event.get("componentId") or "main"),
+                                str(event.get("eventId") or event.get("hash") or ""),
+                                row["capability"], row["attribute"], row["value"],
+                            )
+                            review_id = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
+                            decision = reviews.get(review_id, "auto")
+                            row.update(reviewId=review_id, reviewDecision=decision)
+                            exit_index = bisect_right(not_present_times, dt)
+                            if exit_index < len(not_present_times):
+                                sensor_exit = not_present_times[exit_index]
+                                row["nextSensorExitTime"] = sensor_exit.strftime("%Y-%m-%d %H:%M:%S")
+                                row["secondsToSensorExit"] = round((sensor_exit - dt).total_seconds(), 1)
                             if entry_window is not None:
                                 next_entry = entry_window.entry
                             else:
@@ -2347,6 +2408,11 @@ class State:
                             if next_entry is not None and next_entry > dt:
                                 row["nextCameraEntryTime"] = next_entry.strftime("%Y-%m-%d %H:%M:%S")
                                 row["secondsBeforeCameraEntry"] = round((next_entry - dt).total_seconds(), 1)
+                            if decision == "excluded":
+                                row["verdict"] = "오탐 제외"
+                                excluded_events.append(row)
+                                excluded_count += 1
+                                continue
                             false_count += 1
                             first_false = first_false or time_text
                             last_false = time_text
@@ -2404,6 +2470,7 @@ class State:
 
                 counts = self._idle_totals([{
                     "presentEvents": false_count,
+                    "excludedPresentEvents": excluded_count,
                     "truePresentEvents": true_count,
                     "pendingPresentEvents": pending_count,
                     "notPresentEvents": not_present_count,
@@ -2454,7 +2521,7 @@ class State:
             online_day["falseWindowCount"] = int(online_day["presentEvents"] > 0)
             day["onlineSensorSummary"] = online_day
 
-        for events in (false_events, true_events, pending_events, missed_events):
+        for events in (false_events, excluded_events, true_events, pending_events, missed_events):
             events.sort(key=lambda row: row["_sort"], reverse=True)
             for row in events:
                 del row["_sort"]
@@ -2481,6 +2548,7 @@ class State:
             "daily": daily,
             "devices": device_results,
             "falseEvents": false_events,
+            "excludedEvents": excluded_events,
             "trueEvents": true_events,
             "pendingEvents": pending_events,
             "missedEvents": missed_events,
@@ -3007,8 +3075,9 @@ class State:
 
         scope = "직접 지정" if options.mode == "manual" else "기간 누적"
         result.update(idleStart=start, idleEnd=end, scope=scope)
-        for event in result["falseEvents"]:
-            event.update(self._idle_false_event_details(event, result))
+        review_events = result["falseEvents"] + result["excludedEvents"]
+        for event, detail in zip(review_events, self._idle_false_event_details(result, review_events)):
+            event.update(detail)
         if options.day:
             day = next((row for row in result["daily"] if row["date"] == options.day), None)
             if day is None:
@@ -3026,6 +3095,7 @@ class State:
                 "falseWindowRatePct": 100.0 if false_window else 0.0,
                 "falseDeviceCount": day["falseDevices"],
                 "falseEvents": [row for row in result["falseEvents"] if row["scheduleDate"] == options.day],
+                "excludedEvents": [row for row in result["excludedEvents"] if row["scheduleDate"] == options.day],
                 "trueEvents": [row for row in result["trueEvents"] if row["scheduleDate"] == options.day],
                 "pendingEvents": [row for row in result["pendingEvents"] if row["scheduleDate"] == options.day],
                 "missedEvents": [row for row in result["missedEvents"] if row["scheduleDate"] == options.day],
@@ -3048,34 +3118,91 @@ class State:
         return previous_start, previous_end, snapshot
 
     @staticmethod
-    def _idle_false_event_details(row: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    def _idle_false_event_details(
+        result: dict[str, Any], events: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         def duration(seconds: float) -> str:
-            if seconds < 600:
-                return f"{seconds:g}초"
             minutes, remaining = divmod(seconds, 60)
-            return f"{int(minutes)}분 {remaining:g}초" if remaining else f"{int(minutes)}분"
+            hours, minutes = divmod(int(minutes), 60)
+            parts = []
+            if hours:
+                parts.append(f"{hours}시간")
+            if minutes:
+                parts.append(f"{minutes}분")
+            if remaining or not parts:
+                parts.append(f"{remaining:g}초")
+            return " ".join(parts)
 
         entry_check = result.get("cameraEntryCheck")
         exit_check = result.get("cameraExitCheck")
-        next_entry = row.get("nextCameraEntryTime")
-        reason = row["judgmentReason"]
-        evidence = []
-        if row["cameraReason"] == "after_exit" and exit_check:
-            evidence.append(
-                f"카메라 퇴실 {row['cameraTime']} · 퇴실 후 {duration(row['cameraDeltaSeconds'])}에 감지"
-                f" (허용 {exit_check['exitAfterSeconds']}초)"
+        camera_based = bool(entry_check or exit_check)
+        entry_matches = {}
+        for event in result["trueEvents"]:
+            if event["cameraReason"] == "entry_window":
+                key = (event["deviceId"], event["cameraTime"])
+                best = entry_matches.get(key)
+                if best is None or event["cameraDeltaSeconds"] < best["cameraDeltaSeconds"]:
+                    entry_matches[key] = event
+
+        details = []
+        for row in events:
+            reason = (
+                "카메라 기록으로 판단한 무인시간에 센서가 재실을 감지했습니다."
+                if camera_based else "설정한 무인시간에 센서가 재실을 감지했습니다."
             )
-            if not next_entry:
-                reason = "카메라 퇴실 후 허용 범위를 벗어나 재실 감지"
-        if next_entry and entry_check:
-            evidence.append(
-                f"카메라 입실 {next_entry} · 입실 전 {duration(row['secondsBeforeCameraEntry'])}에 감지"
-                f" (허용 {entry_check['entryBeforeSeconds']}초)"
-            )
-        if not reason:
-            reason = "카메라 무인 구간에 재실 감지" if entry_check else "설정한 무인시간에 재실 감지"
-            evidence.append(f"적용 구간 {row['scheduleStart']} ~ {row['scheduleEnd']}")
-        return {"time": row["time"], "reason": reason, "evidence": evidence}
+            evidence = []
+            next_entry = row.get("nextCameraEntryTime")
+            if next_entry and entry_check:
+                lead = row["secondsBeforeCameraEntry"]
+                before = entry_check["entryBeforeSeconds"]
+                evidence.append(f"카메라 입실 리포트 {next_entry}")
+                if lead > before:
+                    reason = (
+                        f"센서 재실 리포트가 카메라 입실보다 {duration(lead)} 빨랐습니다. "
+                        f"입실 전 허용 오차는 {duration(before)}입니다. "
+                        f"허용 범위를 {duration(lead - before)} 초과해 자동 판정에서 오탐으로 표시됐습니다."
+                    )
+                    match_start = State._parse_idle_datetime(next_entry) - timedelta(seconds=before)
+                    evidence.append(
+                        f"입실 전 가장 이른 매칭 시각 {match_start:%Y-%m-%d %H:%M:%S} "
+                        f"(허용 오차 {duration(before)})"
+                    )
+                match = entry_matches.get((row["deviceId"], next_entry))
+                if match is not None:
+                    difference = match["cameraDeltaSeconds"]
+                    if difference:
+                        direction = "빠름" if match["time"] < next_entry else "늦음"
+                        timing = f"카메라보다 {duration(difference)} {direction}"
+                    else:
+                        timing = "카메라와 같은 시각"
+                    evidence.append(
+                        f"같은 입실에 매칭된 센서 정탐 {match['time']} ({timing})"
+                    )
+            if row["cameraReason"] == "after_exit" and exit_check:
+                evidence.append(
+                    f"직전 카메라 퇴실 리포트 {row['cameraTime']}"
+                    f" · 퇴실 후 허용 오차 {duration(exit_check['exitAfterSeconds'])}"
+                )
+                if not next_entry:
+                    reason = "카메라 퇴실 후 허용 시간이 지나 센서가 재실을 감지했습니다."
+            if not evidence:
+                evidence.append(f"적용 무인시간 {row['scheduleStart']} ~ {row['scheduleEnd']}")
+            if sensor_exit := row.get("nextSensorExitTime"):
+                evidence.append(
+                    f"다음 센서 퇴실 리포트 {sensor_exit}"
+                    f" · 이 재실 리포트 이후 {duration(row['secondsToSensorExit'])}"
+                )
+            else:
+                evidence.append("조회된 이력에서 다음 센서 퇴실 리포트를 찾지 못했습니다.")
+            details.append({
+                "time": row["time"],
+                "reason": reason,
+                "evidence": evidence,
+                "cameraBased": camera_based,
+                "reviewId": row["reviewId"],
+                "reviewDecision": row["reviewDecision"],
+            })
+        return details
 
     def analyze_previous_idle_history(
         self,
@@ -3144,8 +3271,11 @@ class State:
             )
         report_devices = {row["deviceId"]: row for row in snapshot.report["devices"]}
         events_by_device = defaultdict(list)
-        for row in result["falseEvents"]:
-            events_by_device[row["deviceId"]].append(self._idle_false_event_details(row, result))
+        excluded_by_device = defaultdict(list)
+        review_events = result["falseEvents"] + result["excludedEvents"]
+        for row, detail in zip(review_events, self._idle_false_event_details(result, review_events)):
+            target = excluded_by_device if row["reviewDecision"] == "excluded" else events_by_device
+            target[row["deviceId"]].append(detail)
         devices = []
         for row in result["devices"]:
             device_id = row["deviceId"]
@@ -3157,6 +3287,7 @@ class State:
                 "pendingCount": row["pendingPresentEvents"],
                 "times": [event["time"] for event in events],
                 "events": events,
+                "excludedEvents": excluded_by_device[device_id],
                 "hasPresenceHistory": bool(report_device.get("counts", {}).get("presence_total")),
                 "truncated": bool(report_device.get("truncated")),
             })
@@ -4342,13 +4473,15 @@ class State:
         for x in idle.get("devices", []):
             pending = x.get("pendingPresentEvents", 0)
             pending_note = f"<div class='previous-all-note'>확인 필요 {esc(pending)}건</div>" if pending else ""
+            excluded = x["excludedPresentEvents"]
+            excluded_note = f"<div class='previous-all-note'>오탐 제외 {excluded}건</div>" if excluded else ""
             exit_count = x["trueNotPresentEvents"]
             exit_note = f"<div class='previous-all-note'>퇴실 정탐 {exit_count}건</div>" if exit_count else ""
             verdict_class = "bad" if x["verdict"] in ("오탐", "미탐") else "warnhealth" if x["verdict"] == "확인 필요" else "good"
             idle_rows.append(
                 "<tr>"
                 f"<td>{esc(x.get('device'))}</td>"
-                f"<td class='num'>{esc(x.get('presentEvents'))}{pending_note}</td>"
+                f"<td class='num'>{esc(x.get('presentEvents'))}{pending_note}{excluded_note}</td>"
                 f"<td class='num'>{esc(x.get('notPresentEvents'))}{exit_note}</td>"
                 f"<td class='num'>{esc(x.get('episodes'))}</td>"
                 f"<td>{esc(x.get('firstFalse') or '-')}</td>"
@@ -4361,11 +4494,12 @@ class State:
 
         event_rows = []
         detail_events = (
-            idle["falseEvents"] + idle["pendingEvents"] + idle["missedEvents"]
+            idle["falseEvents"] + idle["excludedEvents"] + idle["pendingEvents"] + idle["missedEvents"]
             + [row for row in idle["trueEvents"] if row["cameraReason"] in ("confirmed_occupancy", "exit_window")]
         )
         for x in sorted(detail_events, key=lambda row: row["time"], reverse=True):
             verdict_class = "bad" if x["verdict"] in ("오탐", "미탐") else "warnhealth" if x["verdict"] == "확인 필요" else "good"
+            verdict = "오탐 확정" if x.get("reviewDecision") == "confirmed" else x["verdict"]
             missed = x["verdict"] == "미탐"
             time_source = "<div class='previous-all-note'>카메라 입실</div>" if missed else ""
             camera_note = f"<div class='previous-all-note'>{esc(x['cameraTime'])}</div>" if not missed else ""
@@ -4376,7 +4510,7 @@ class State:
                 f"<td>{esc(x.get('capability'))}</td>"
                 f"<td>{esc(x.get('attribute'))}</td>"
                 f"<td>{esc(x.get('value'))}</td>"
-                f"<td class='{verdict_class}'>{esc(x['verdict'])}</td>"
+                f"<td class='{verdict_class if verdict != '오탐 제외' else ''}'>{esc(verdict)}</td>"
                 f"<td>{esc(x['judgmentReason'] or '—')}"
                 f"{camera_note}</td>"
                 "</tr>"
@@ -4398,6 +4532,9 @@ class State:
         false_episode = int(summary.get("falseEpisodes", 0) or 0)
         pending_present = idle["pendingPresentEvents"]
         pending_note = f" · 확인 필요 {pending_present}건" if pending_present else ""
+        excluded_present = idle["excludedPresentEvents"]
+        if excluded_present:
+            pending_note += f" · 오탐 제외 {excluded_present}건"
         missed_note = ""
         if entry_check := idle.get("cameraEntryCheck"):
             missed_count = f"{idle['missedPresentEvents']}건" if idle["entryChecks"] else "판정 가능 구간 없음"
@@ -4833,8 +4970,13 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .idle-explanation-dialog header{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .idle-explanation-dialog h3{margin:0;overflow-wrap:anywhere}
 .idle-explanation-dialog ol{padding-left:28px;max-height:50vh;overflow:auto;font-variant-numeric:tabular-nums;line-height:1.8}
-.idle-explanation-dialog li+li{border-top:1px solid #eaecf0;margin-top:8px;padding-top:8px}
-.idle-explanation-evidence{font-size:12px;color:#475467}
+.idle-explanation-dialog ol>li+li{border-top:1px solid #eaecf0;margin-top:8px;padding-top:8px}
+.idle-explanation-detection{font-weight:700}
+.idle-explanation-evidence{margin:6px 0 0;padding-left:18px;font-size:13px;color:#475467}
+.idle-review-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin-top:8px}
+.idle-review-actions button{font-size:12px;padding:5px 9px}
+.idle-review-state{font-size:12px;font-weight:700;color:#344054}
+.idle-review-status:not(:empty){font-size:13px;color:#344054;margin-bottom:8px}
 .idle-views [aria-pressed=true]{background:#eaf1ff;color:#1849a9;box-shadow:inset 0 0 0 1px #b9cef6}
 .idle-views .idle-fields{align-items:center}
 .idle-box [hidden]{display:none}
@@ -5046,6 +5188,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
           <form method="dialog"><button class="ghost" autofocus>닫기</button></form>
         </header>
         <p id="idleExplanationPeriod"></p>
+        <div id="idleReviewStatus" class="idle-review-status" role="status"></div>
         <ol id="idleExplanationEvents"></ol>
       </dialog>
 
@@ -5222,26 +5365,26 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
       </div>
       <div class="camera-tolerance-grid">
         <div class="field" style="min-width:0">
-          <label for="cameraEntryBefore">입실 감지 전 허용 (초)</label>
-          <input id="cameraEntryBefore" type="number" min="0" max="600" step="1" value="60" required aria-describedby="cameraCrosscheckHelp">
+          <label for="cameraEntryBefore">카메라 입실 전 허용 오차 (초)</label>
+          <input id="cameraEntryBefore" type="number" min="0" max="600" step="1" value="120" required aria-describedby="cameraCrosscheckHelp">
         </div>
         <div class="field" style="min-width:0">
-          <label for="cameraEntryAfter">입실 감지 후 허용 (초)</label>
-          <input id="cameraEntryAfter" type="number" min="0" max="600" step="1" value="60" required aria-describedby="cameraCrosscheckHelp">
+          <label for="cameraEntryAfter">카메라 입실 후 허용 오차 (초)</label>
+          <input id="cameraEntryAfter" type="number" min="0" max="600" step="1" value="120" required aria-describedby="cameraCrosscheckHelp">
         </div>
       </div>
       <div class="camera-tolerance-grid">
         <div class="field" style="min-width:0">
-          <label for="cameraExitBefore">퇴실 감지 전 허용 (초)</label>
-          <input id="cameraExitBefore" type="number" min="0" max="600" step="1" value="60" required aria-describedby="cameraExitHelp">
+          <label for="cameraExitBefore">카메라 퇴실 전 허용 오차 (초)</label>
+          <input id="cameraExitBefore" type="number" min="0" max="600" step="1" value="120" required aria-describedby="cameraExitHelp">
         </div>
         <div class="field" style="min-width:0">
-          <label for="cameraExitAfter">퇴실 감지 후 허용 (초)</label>
-          <input id="cameraExitAfter" type="number" min="0" max="600" step="1" value="60" required aria-describedby="cameraExitHelp">
+          <label for="cameraExitAfter">카메라 퇴실 후 허용 오차 (초)</label>
+          <input id="cameraExitAfter" type="number" min="0" max="600" step="1" value="120" required aria-describedby="cameraExitHelp">
         </div>
       </div>
-      <div id="cameraCrosscheckHelp" class="extra-help">카메라 기준 자동에서도 입실 감지 전후 허용 범위에 들어온 재실 감지를 정탐으로 집계합니다. 매일 같은 시간대와 실제 퇴실·입실 직접 입력은 카메라 재실·퇴실 기록도 함께 확인합니다.</div>
-      <div id="cameraExitHelp" class="extra-help">퇴실 허용 시간은 각각 0~600초(최대 10분)입니다. 범위 안의 재실 신호는 오탐에서 제외하고 센서 퇴실 신호는 퇴실 정탐으로 집계합니다.</div>
+      <div id="cameraCrosscheckHelp" class="extra-help">카메라와 센서의 리포트 시각 차이를 입실·퇴실 전후 각각 0~600초(0~10분)까지 허용합니다. 기본값은 각각 120초(2분)입니다. 입실 전 120초는 카메라 입실보다 센서가 최대 2분 먼저 재실을 보고할 수 있다는 뜻입니다.</div>
+      <div id="cameraExitHelp" class="extra-help">퇴실 허용 오차는 카메라 퇴실 리포트 시각을 기준으로 적용합니다. 허용 범위 안의 센서 재실 리포트는 퇴실 전환으로, 센서 퇴실 리포트는 퇴실 정탐으로 집계합니다. 매일 같은 시간대와 퇴실·입실 직접 입력에서는 카메라 재실·퇴실 기록도 함께 확인합니다.</div>
       <div class="extra-help">카메라 입실 전후 허용 범위가 조회기간 안에 들어오고 재실 감지가 없으면 센서별로 미탐 1건을 집계합니다.</div>
       <div class="extra-help">
         자동 분석은 기준 야간시간과 가장 크게 겹치는 Camera 퇴실→입실 구간을 찾습니다.\n        cameraEvent personDisappear를 마지막 실제 퇴실, 다음 person을 최초 실제 입실로 사용하며 motion inactive/active는 보조 검증합니다.
@@ -6150,6 +6293,8 @@ let idlePrevious=null;
 let idlePreviousError="";
 let idleView="period";
 let idleAnalysisSeq=0;
+let idleAnalysisParams=null;
+let idleReviewSaving=false;
 const idleSummarySelections=new Map();
 const idleFormFields=["idleMode","idleRangeMode","idleRangeStart","idleRangeEnd","idleDailyStart","idleDailyEnd","idleLastExit","idleFirstEntry"];
 
@@ -6200,6 +6345,7 @@ function watchCameraPreparation(report){
 
 function clearIdleResults(message){
   idleAnalysisSeq++;
+  idleAnalysisParams=null;
   idleResult=null;
   idlePrevious=null;
   idlePreviousError="";
@@ -6301,50 +6447,113 @@ function idlePreviousCell(row){
   if(idlePrevious.unavailableReason)return "확인 불가";
   const record=idlePrevious.byDevice.get(row.deviceId);
   if(!record)return "—";
+  const excluded=record.excludedEvents.length;
   const pending=record.pendingCount?`<div class="camera-source idle-verdict-pending">확인 필요 ${record.pendingCount}건</div>`:"";
   const notes=pending+(record.truncated?'<div class="camera-source">조회 상한 도달</div>':"");
-  if(!record.count)return (record.hasPresenceHistory?"0건":"재실 기록 없음")+notes;
+  if(!record.count&&!excluded)return (record.hasPresenceHistory?"0건":"재실 기록 없음")+notes;
+  const counts=`오탐 ${record.count}건${excluded?` · 제외 ${excluded}건`:""}`;
   return `<button class="idle-day-link" type="button" data-idle-previous="${esc(row.deviceId)}"
-    aria-label="${esc(row.device)} 이전 오탐 이력 ${record.count}건">${record.count}건</button>
-    <div class="camera-source">${esc(record.times[0])}</div>${notes}`;
+    aria-label="${esc(row.device)} 이전 이력 ${counts}">${counts}</button>
+    <div class="camera-source">${esc(record.times[0]||record.excludedEvents[0].time)}</div>${notes}`;
 }
 
-function showIdleExplanation(title,period,events){
-  $("idleExplanationTitle").textContent=title;
-  $("idleExplanationPeriod").textContent=period;
-  $("idleExplanationEvents").innerHTML=events.map(event=>`<li>
-    <time>${esc(event.time)}</time>
+const idleReviewLabels={auto:"자동 오탐",confirmed:"오탐 확정",excluded:"오탐 제외"};
+
+function showIdleExplanation(deviceId,device,period,events,previous=false){
+  const dialog=$("idleExplanationDialog");
+  dialog.dataset.deviceId=deviceId;
+  dialog.dataset.previous=previous?"1":"0";
+  const scope=previous?"이전 ":"";
+  const basis=events[0].cameraBased?"카메라 기준 ":"";
+  const excluded=events.filter(event=>event.reviewDecision==="excluded").length;
+  $("idleExplanationTitle").textContent=`${device} · ${basis}${scope}오탐 ${events.length-excluded}건${excluded?` · 제외 ${excluded}건`:""}`;
+  $("idleExplanationPeriod").textContent=`분석 기간 ${period}`;
+  $("idleReviewStatus").textContent="";
+  $("idleExplanationEvents").innerHTML=events.sort((a,b)=>b.time.localeCompare(a.time)).map(event=>`<li>
+    <div class="idle-explanation-detection">센서 재실 리포트 <time>${esc(event.time)}</time></div>
     <div>${esc(event.reason)}</div>
-    ${event.evidence.map(note=>`<div class="idle-explanation-evidence">${esc(note)}</div>`).join("")}
+    <ul class="idle-explanation-evidence">${event.evidence.map(note=>`<li>${esc(note)}</li>`).join("")}</ul>
+    <div class="idle-review-actions">
+      <span class="idle-review-state">${idleReviewLabels[event.reviewDecision]}</span>
+      <button type="button" class="ghost" data-idle-review="confirmed" data-event-id="${esc(event.reviewId)}"${event.reviewDecision==="confirmed"?" disabled":""}>오탐 확정</button>
+      <button type="button" class="ghost" data-idle-review="excluded" data-event-id="${esc(event.reviewId)}"${event.reviewDecision==="excluded"?" disabled":""}>오탐 제외</button>
+      ${event.reviewDecision!=="auto"?`<button type="button" class="ghost" data-idle-review="auto" data-event-id="${esc(event.reviewId)}">자동 판정으로 되돌리기</button>`:""}
+    </div>
   </li>`).join("");
-  $("idleExplanationDialog").showModal();
+  if(!dialog.open)dialog.showModal();
 }
 
-function showIdlePreviousDevice(button){
-  const deviceId=button.dataset.idlePrevious;
+function showIdlePreviousDevice(deviceId){
   const record=idlePrevious?.byDevice.get(deviceId);
   const device=idleResult?.devices.find(row=>row.deviceId===deviceId);
-  if(!record?.events.length||!device)return;
+  if(!record||!device)return;
+  const events=[...record.events,...record.excludedEvents];
+  if(!events.length)return;
   const period=idlePreviousPeriod()+(record.truncated?" · 조회 상한 도달":"");
-  showIdleExplanation(`${device.device} 이전 오탐 ${record.count}건`,period,record.events);
+  showIdleExplanation(deviceId,device.device,period,events,true);
 }
 
-function showIdleFalseDevice(button){
+function showIdleFalseDevice(deviceId){
   const result=idleResult;
   if(!result)return;
-  const deviceId=button.dataset.idleFalse;
   const day=idleView==="day"?result.daily.find(row=>row.date===$("idleDay").value):null;
-  const events=result.falseEvents.filter(event=>event.deviceId===deviceId&&(!day||event.scheduleDate===day.date));
+  const events=[...result.falseEvents,...result.excludedEvents]
+    .filter(event=>event.deviceId===deviceId&&(!day||event.scheduleDate===day.date));
   if(!events.length)return;
   const period=`${idleDateText(day?.start||result.idleStart)} ~ ${idleDateText(day?.end||result.idleEnd)} KST`;
-  showIdleExplanation(`${events[0].device} 오탐 ${events.length}건`,period,events);
+  showIdleExplanation(deviceId,events[0].device,period,events);
+}
+
+async function saveIdleReview(button){
+  const params=idleAnalysisParams;
+  if(idleReviewSaving||!params)return;
+  const report=lastReportResult;
+  const sequence=idleAnalysisSeq;
+  const dialog=$("idleExplanationDialog");
+  const {deviceId,previous}=dialog.dataset;
+  const {eventId,idleReview:decision}=button.dataset;
+  const current=()=>sequence===idleAnalysisSeq&&report===lastReportResult&&idleReportIsSelected();
+  const showing=()=>dialog.open&&dialog.dataset.deviceId===deviceId&&dialog.dataset.previous===previous&&current();
+  const controls=dialog.querySelectorAll("button[data-idle-review]:enabled");
+  const status=$("idleReviewStatus");
+  idleReviewSaving=true;
+  controls.forEach(control=>control.disabled=true);
+  status.textContent="판정을 저장하고 있습니다…";
+  let saved=false;
+  try{
+    await postJSON("/api/idle-event-review",{eventId,decision});
+    saved=true;
+    if(!current())return;
+    const isPrevious=previous==="1";
+    const route=isPrevious?"/api/idle-previous-history?":"/api/idle-overview?";
+    const result=await getJSON(route+params);
+    if(!current())return;
+    if(isPrevious)setIdlePrevious(result);
+    else idleResult=result;
+    renderIdleResults();
+    if(showing()){
+      if(isPrevious)showIdlePreviousDevice(deviceId);
+      else showIdleFalseDevice(deviceId);
+      status.textContent=decision==="auto"?"자동 판정으로 되돌렸습니다.":`${idleReviewLabels[decision]} 판정을 저장했습니다.`;
+    }
+  }catch(e){
+    if(showing())status.textContent=saved?`판정 저장 완료 · 결과 갱신 실패 · ${e.message}`:e.message;
+  }finally{
+    idleReviewSaving=false;
+    controls.forEach(control=>control.disabled=false);
+  }
+}
+
+function setIdlePrevious(result){
+  idlePrevious={...result,byDevice:new Map(result.devices.map(row=>[row.deviceId,row]))};
+  idlePreviousError="";
 }
 
 async function loadIdlePrevious(params,sequence,report){
   try{
     const result=await getJSON("/api/idle-previous-history?"+params);
     if(sequence!==idleAnalysisSeq||report!==lastReportResult||!idleReportIsSelected())return;
-    idlePrevious={...result,byDevice:new Map(result.devices.map(row=>[row.deviceId,row]))};
+    setIdlePrevious(result);
   }catch(e){
     if(sequence!==idleAnalysisSeq||report!==lastReportResult||!idleReportIsSelected())return;
     idlePreviousError=e.message;
@@ -6382,7 +6591,8 @@ function summarizeIdleSelection(result,shown,selectedIds,byDay){
   if(selectedIds.size===result.onlineSensorIds.length)return shown.onlineSensorSummary;
   const totals={
     deviceCount:0,falseDeviceCount:0,presentEvents:0,notPresentEvents:0,
-    episodes:0,truePresentEvents:0,pendingPresentEvents:0,trueNotPresentEvents:0,missedPresentEvents:0,entryChecks:0
+    episodes:0,truePresentEvents:0,pendingPresentEvents:0,excludedPresentEvents:0,
+    trueNotPresentEvents:0,missedPresentEvents:0,entryChecks:0
   };
   for(const row of shown.devices){
     if(!selectedIds.has(row.deviceId))continue;
@@ -6393,6 +6603,7 @@ function summarizeIdleSelection(result,shown,selectedIds,byDay){
     totals.episodes+=row.episodes;
     totals.truePresentEvents+=row.truePresentEvents;
     totals.pendingPresentEvents+=row.pendingPresentEvents;
+    totals.excludedPresentEvents+=row.excludedPresentEvents;
     totals.trueNotPresentEvents+=row.trueNotPresentEvents;
     totals.missedPresentEvents+=row.missedPresentEvents;
     totals.entryChecks+=row.entryChecks;
@@ -6432,6 +6643,7 @@ function renderIdleSummary(result,shown,byDay){
     ["오탐율",idleOnlineRate(summary),result.falseRateRule]
   ];
   if(!byDay)cards.push(["오탐 구간",evaluated?`${summary.falseWindowCount}/${result.windowCount}`:"—"]);
+  if(summary.excludedPresentEvents)cards.push(["오탐 제외",summary.excludedPresentEvents]);
   if(result.cameraEntryCheck)cards.push(["정탐 Present",evaluated?summary.truePresentEvents:"—"]);
   if(result.cameraExitCheck)cards.push(["퇴실 정탐",evaluated?summary.trueNotPresentEvents:"—"]);
   if(summary.pendingPresentEvents)cards.push(["확인 필요 Present",summary.pendingPresentEvents]);
@@ -6485,10 +6697,13 @@ function renderIdleResults(){
   renderIdleSummary(r,shown,byDay);
 
   const verdictClass=row=>["오탐","미탐"].includes(row.verdict)?"idle-verdict-bad":row.verdict==="확인 필요"?"idle-verdict-pending":"idle-verdict-ok";
-  const deviceVerdict=row=>row.presentEvents
-    ? `<button class="idle-day-link idle-false-link" type="button" data-idle-false="${esc(row.deviceId)}"
-        aria-label="${esc(row.device)} 오탐 ${row.presentEvents}건 상세">오탐 상세</button>`
-    : esc(row.verdict);
+  const deviceVerdict=row=>{
+    if(!row.presentEvents&&!row.excludedPresentEvents)return esc(row.verdict);
+    const label=row.presentEvents?"오탐 상세":`제외 ${row.excludedPresentEvents}건 상세`;
+    const link=`<button class="idle-day-link idle-false-link" type="button" data-idle-false="${esc(row.deviceId)}"
+      aria-label="${esc(row.device)} ${label}">${label}</button>`;
+    return row.presentEvents?link:`${esc(row.verdict)}<div class="camera-source">${link}</div>`;
+  };
   const presentCount=row=>`<b>${row.presentEvents}</b>${entryCheck?`<div class="camera-source">정탐 ${row.truePresentEvents}</div>`:""}
     ${row.pendingPresentEvents?`<div class="camera-source idle-verdict-pending">확인 필요 ${row.pendingPresentEvents}</div>`:""}`;
   if(!byDay){
@@ -6517,14 +6732,16 @@ function renderIdleResults(){
 
   const inView=events=>byDay?events.filter(row=>row.scheduleDate===date):events;
   const falseEvents=inView(r.falseEvents);
+  const excludedEvents=inView(r.excludedEvents);
   const trueEvents=inView(r.trueEvents);
   const delayed=trueEvents.filter(row=>row.cameraReason==="confirmed_occupancy");
   const exitAccepted=trueEvents.filter(row=>row.cameraReason==="exit_window");
   const pendingEvents=inView(r.pendingEvents);
   const missedEvents=inView(r.missedEvents);
-  const events=[...falseEvents,...delayed,...exitAccepted,...pendingEvents,...missedEvents].sort((a,b)=>b.time.localeCompare(a.time));
+  const events=[...falseEvents,...excludedEvents,...delayed,...exitAccepted,...pendingEvents,...missedEvents].sort((a,b)=>b.time.localeCompare(a.time));
   $("idleEventCount").textContent=[
     `오탐 ${falseEvents.length}건`,
+    excludedEvents.length?`제외 ${excludedEvents.length}건`:"",
     entryCheck?`미탐 ${missedEvents.length}건`:"",
     delayed.length?`지연 정탐 ${delayed.length}건`:"",
     exitAccepted.length?`퇴실 전환 허용 ${exitAccepted.length}건`:"",
@@ -6533,7 +6750,7 @@ function renderIdleResults(){
   $("idleEventRows").innerHTML=events.map(row=>
     `<tr><td>${esc(row.scheduleDate)}</td><td>${esc(row.time)}${row.verdict==="미탐"?'<div class="camera-source">카메라 입실</div>':""}</td><td>${esc(row.device)}</td>
       <td>${esc(row.capability||"—")}</td><td>${esc(row.attribute||"—")}</td><td>${esc(row.value||"—")}</td>
-      <td class="${verdictClass(row)}">${esc(row.verdict)}</td>
+      <td class="${row.reviewDecision==="excluded"?"":verdictClass(row)}">${esc(row.reviewDecision==="confirmed"?"오탐 확정":row.verdict)}</td>
       <td>${esc(row.judgmentReason||"—")}${row.cameraTime&&row.verdict!=="미탐"?`<div class="camera-source">${esc(row.cameraTime)}</div>`:""}</td></tr>`
   ).join("")||'<tr><td colspan="8" style="text-align:center">오탐·미탐 및 지연 감지 기록 없음</td></tr>';
 }
@@ -6562,6 +6779,7 @@ async function analyzeIdle(){
     });
     const result=await getJSON("/api/idle-overview?"+params);
     if(sequence!==idleAnalysisSeq||report!==lastReportResult||!idleReportIsSelected())return;
+    idleAnalysisParams=params;
     idleResult=result;
     setupIdleSummaryPicker(result);
     const daySelect=$("idleDay");
@@ -7125,9 +7343,13 @@ $("idleDayRows").addEventListener("click",event=>{
 });
 $("idleDeviceRows").addEventListener("click",event=>{
   const current=event.target.closest("button[data-idle-false]");
-  if(current){showIdleFalseDevice(current);return;}
+  if(current){showIdleFalseDevice(current.dataset.idleFalse);return;}
   const button=event.target.closest("button[data-idle-previous]");
-  if(button)showIdlePreviousDevice(button);
+  if(button)showIdlePreviousDevice(button.dataset.idlePrevious);
+});
+$("idleExplanationEvents").addEventListener("click",event=>{
+  const button=event.target.closest("button[data-idle-review]");
+  if(button)void saveIdleReview(button);
 });
 
 updateTestPeriod();
@@ -7408,6 +7630,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         p = urlparse(self.path)
         try:
+            if p.path == "/api/idle-event-review":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 4096:
+                        raise ValueError("invalid length")
+                    obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                except ValueError as e:
+                    raise DashboardError("오탐 판정의 저장 형식이 올바르지 않습니다.") from e
+                return self.send_json(STATE.save_idle_event_review(obj))
+
             if p.path == "/api/camera-config":
                 try:
                     length = int(self.headers.get("Content-Length", "0") or 0)
