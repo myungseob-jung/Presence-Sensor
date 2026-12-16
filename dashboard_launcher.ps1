@@ -169,6 +169,10 @@ try {
         }
     }
     Write-Host "Dashboard ready at $url ($expected)"
+    if (!$Demo -and $Port -eq 8765 -and (Test-Path "$PSScriptRoot\.lan\enabled")) {
+        try { & "$PSScriptRoot\presence-lan.ps1" }
+        catch { Write-Warning "LAN proxy unavailable. $($_.Exception.Message)" }
+    }
     if ($Mode -in @('Browser', 'Startup')) {
         Start-Process -FilePath $url
     }

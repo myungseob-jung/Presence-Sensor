@@ -13,6 +13,7 @@ $manifest = Join-Path $dist 'installer-manifest.json'
 $watchLog = Join-Path $cache 'installer-watch.log'
 $appFiles = @(
     'smartthings_sensor_dashboard.py', 'dashboard_launcher.ps1',
+    'presence-lan.ps1', 'presence-nginx.conf',
     'run_dashboard.bat', 'open_dashboard.bat', 'run_demo.bat',
     'run_dashboard_server_only.bat', 'start_dashboard_server.bat',
     'autostart_dashboard.cmd', 'run_dashboard_hidden.vbs', 'dashboard_watchdog.vbs',

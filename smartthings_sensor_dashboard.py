@@ -19,6 +19,8 @@ import sys
 import tempfile
 import threading
 import time
+from copy import copy
+from http.cookies import SimpleCookie
 import traceback
 import uuid
 import webbrowser
@@ -37,7 +39,7 @@ from zoneinfo import ZoneInfo
 import holidays
 
 APP_TITLE = "SmartThings 재실 센서 모니터"
-APP_VERSION = "0.1.37"
+APP_VERSION = "0.1.38"
 DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
 LIVE_HISTORY_RETENTION = timedelta(days=7)
@@ -450,6 +452,7 @@ class State:
         self.timeline_recordings: dict[str, TimelineRecording] = {}
         self.jobs: dict[str, dict[str, Any]] = {}
         self.report_generation = 0
+        self.lan_views = {}
         self.room_report_cache: dict[tuple, ReportSnapshot] = {}
         self.device_caps_cache: dict[str, set[str]] = {}
         # Device Health cache. Report event count와 현재 연결상태는 별도 관리.
@@ -600,6 +603,9 @@ class State:
     def _clear_session(self, *, clear_saved_history: bool = False) -> None:
         with self.lock:
             self.inventory = None
+            for _, view in self.lan_views.values():
+                view.report_generation += 1
+            self.lan_views.clear()
             self.active_report = None
             self.report_generation += 1
             # In-flight lookups hold the old history caches after the session ends.
@@ -6121,6 +6127,12 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 @container(max-width:880px){.fluct-grid{grid-template-columns:1fr}}
 
 @media(max-width:1250px){.grid{grid-template-columns:repeat(3,1fr)}.summary{grid-template-columns:repeat(3,1fr)}}@media(max-width:900px){.shell{grid-template-columns:1fr}.sidebar{display:flex;overflow:auto;border-right:0;border-bottom:1px solid #d8dee9}.side-title{display:none}.room-btn{min-width:150px}.grid{grid-template-columns:repeat(2,1fr)}}@media(max-width:600px){.grid{grid-template-columns:1fr}.summary{grid-template-columns:1fr 1fr}}
+@media(max-width:600px){
+  .top{position:static;padding:10px}
+  .toprow .field,.toprow .field.wide{width:100%;min-width:0}
+  .shell>*{min-width:0}
+  .brand-wrap{flex-wrap:wrap}
+}
 </style>
 </head><body>
 <div class="top">
@@ -6722,6 +6734,10 @@ async function getJSON(url,signal){let r;try{r=await fetch(url,{cache:"no-store"
 async function status(){
   try{
     const s=await getJSON("/api/status");
+    if(s.lan){
+      $("status").textContent="사내망 조회 전용 · V"+s.appVersion;
+      return;
+    }
     const pendingDates=Array.isArray(s.rawCsvPendingSyncDates)?s.rawCsvPendingSyncDates:[];
     const rawCsvLabel=s.rawCsvLastStorage==="fallback"
       ? `Raw CSV 로컬 임시 저장 · NAS 동기화 대기 ${pendingDates.length}일`
@@ -6845,6 +6861,13 @@ async function connect(){
 
 async function autoLoginConnect(){
   busy(true);
+  if(lanView){
+    try{
+      await applyInventory(await getJSON("/api/inventory/current"),"서버 목록 연결");
+    }catch(e){msg(e.message,"warn");}
+    finally{busy(false);}
+    return;
+  }
   msg("기존 SmartThings CLI 인증 세션으로 자동 연결합니다.","info");
 
   try{
@@ -9529,6 +9552,12 @@ async function heartbeat(){
     if(p){p.className="pill";p.textContent="서버 재확인중";}
   }
 }
+const lanView=/*LAN_VIEW*/false;
+if(lanView){
+  document.body.classList.add("lan-view");
+  $("connect").style.display=$("logoutBtn").style.display="none";
+  $("autoLogin").textContent="서버 목록 새로고침";
+}
 status();
 setupPresenceTimeline();
 
@@ -9585,7 +9614,8 @@ $("idleExplanationEvents").addEventListener("click",event=>{
 });
 
 updateTestPeriod();
-restoreAfterBrowserRefresh();
+if(lanView)autoLoginConnect();
+else restoreAfterBrowserRefresh();
 setInterval(heartbeat,5000);
 </script></body></html>
 '''
@@ -9659,27 +9689,77 @@ class Handler(BaseHTTPRequestHandler):
             pass
         raise ConnectionAbortedError("실시간 측정을 중지했습니다.")
 
+    def lan_view(self):
+        # Share the host's inventory, storage locks and caches. Keep each
+        # browser's cancellation generation, jobs and current report separate.
+        cookies = SimpleCookie(self.headers.get("Cookie", ""))
+        key = cookies["ps_view"].value if "ps_view" in cookies else ""
+        now = time.monotonic()
+        with STATE.lock:
+            views = STATE.lan_views
+            for old, (seen, view) in list(views.items()):
+                if now - seen > 1800 and not view._report_query_running():
+                    del views[old]
+            if key in views:
+                view = views[key][1]
+            else:
+                if len(views) >= 32:
+                    raise DashboardError("사내망 조회 사용자가 많습니다. 잠시 후 다시 시도하세요.")
+                key = uuid.uuid4().hex
+                self.new_view = key
+                view = copy(STATE)
+                view.lan_views = {}
+                view.jobs = {}
+                view.active_report = None
+                view.timeline_recordings = {}
+                view._device_history_page = STATE._device_history_page
+            view.inventory = STATE.inventory
+            views[key] = (now, view)
+            return view
+
+    def end_headers(self):
+        if getattr(self, "new_view", None):
+            self.send_header("Set-Cookie", f"ps_view={self.new_view}; Path=/; HttpOnly; SameSite=Strict")
+        super().end_headers()
+
     def do_GET(self):
         p = urlparse(self.path)
         q = parse_qs(p.query)
+        lan = self.headers.get("X-Presence-LAN") == "1"
         try:
+            if lan:
+                if p.path in ("/api/connect", "/api/logout"):
+                    return self.send_json({"error": "계정 관리는 서버 PC에서만 가능합니다."}, 403)
+                if p.path == "/api/status":
+                    return self.send_json({"lan": True, "appVersion": APP_VERSION})
+                if p.path == "/api/health":
+                    return self.send_json({"ok": True, "lan": True})
+            state = self.lan_view() if lan else STATE
+            if lan and state.inventory is None and p.path not in ("/", "/favicon.ico"):
+                raise DashboardError("서버 PC에서 SmartThings에 연결한 뒤 서버 목록을 새로고침하세요.")
             if p.path == "/":
+                # The reverse proxy overwrites the LAN header on every request.
                 page = PAGE.replace("__APP_TITLE__", html.escape(APP_TITLE)).replace("__APP_VERSION__", APP_VERSION)
+                if lan:
+                    page = page.replace("/*LAN_VIEW*/false", "true").replace(
+                        "</head>", "<style>.lan-view :is(#extraSaveBtn,#cameraConfigSaveBtn,"
+                        "#cameraUnlinkBtn,#timelineLive,[data-idle-review]){display:none!important}"
+                        "</style></head>")
                 return self.send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
             if p.path == "/api/status":
-                return self.send_json(STATE.status())
+                return self.send_json(state.status())
 
             if p.path == "/api/report-extra":
-                return self.send_json(STATE.load_report_extra())
+                return self.send_json(state.load_report_extra())
 
             if p.path == "/api/camera-config":
-                return self.send_json(STATE.get_camera_config(
+                return self.send_json(state.get_camera_config(
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                 ))
 
             if p.path == "/api/camera-events":
-                return self.send_json(STATE.camera_events_for_room(
+                return self.send_json(state.camera_events_for_room(
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
@@ -9688,10 +9768,19 @@ class Handler(BaseHTTPRequestHandler):
                 ))
 
             if p.path == "/api/inventory/current":
-                with STATE.lock:
-                    current_inventory = STATE.inventory
+                with state.lock:
+                    current_inventory = state.inventory
                 if current_inventory is None:
                     raise DashboardError("현재 로드된 Location/Room/Device 목록이 없습니다.")
+                if lan:
+                    # The UI only needs IDs and capability names from CLI device details.
+                    devices = [
+                        {"deviceId": did(d), "components": [
+                            {"capabilities": [{"id": c.get("id")} for c in component.get("capabilities") or []]}
+                            for component in d.get("components") or []]}
+                        for d in current_inventory["devices"]
+                    ]
+                    return self.send_json({**current_inventory, "devices": devices})
                 return self.send_json(current_inventory)
 
             if p.path == "/api/health":
@@ -9699,15 +9788,15 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "appVersion": APP_VERSION,
                     "sourceHash": APP_SOURCE_HASH,
-                    "demo": STATE.demo,
+                    "demo": state.demo,
                     "time": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
                 })
             if p.path == "/api/connect":
                 auth_mode = q.get("auth", ["session"])[0]
-                return self.send_json(STATE.load_inventory(force_login=(auth_mode == "fresh")))
+                return self.send_json(state.load_inventory(force_login=(auth_mode == "fresh")))
 
             if p.path == "/api/logout":
-                return self.send_json(STATE.logout())
+                return self.send_json(state.logout())
             if p.path == "/api/report/start":
                 location_id = q.get("location", [""])[0]
                 room_id = q.get("room", ["__ALL__"])[0]
@@ -9720,14 +9809,20 @@ class Handler(BaseHTTPRequestHandler):
                     limit = int(q.get("limit", [str(DEFAULT_LIMIT)])[0])
                 except ValueError:
                     limit = DEFAULT_LIMIT
-                job_id = STATE.start_report_job(location_id, room_id, start, end, limit)
+                if lan:
+                    limit = max(100, min(5000, limit))
+                    with state.lock:
+                        for old_id in list(state.jobs)[:-9]:
+                            if state.jobs[old_id]["status"] not in ("queued", "running"):
+                                del state.jobs[old_id]
+                job_id = state.start_report_job(location_id, room_id, start, end, limit)
                 return self.send_json({"jobId": job_id})
             if p.path == "/api/report/job":
                 job_id = q.get("id", [""])[0]
                 preparation_only = q.get("preparation", [""])[0] == "1"
-                return self.send_json(STATE.job_status(job_id, preparation_only=preparation_only))
+                return self.send_json(state.job_status(job_id, preparation_only=preparation_only))
             if p.path == "/api/idle-analysis":
-                return self.send_json(STATE.analyze_idle_false_alarms(
+                return self.send_json(state.analyze_idle_false_alarms(
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
@@ -9738,7 +9833,7 @@ class Handler(BaseHTTPRequestHandler):
                 ))
 
             if p.path == "/api/idle-overview":
-                return self.send_json(STATE.analyze_idle_overview(
+                return self.send_json(state.analyze_idle_overview(
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
@@ -9748,7 +9843,7 @@ class Handler(BaseHTTPRequestHandler):
                 ))
 
             if p.path == "/api/idle-previous-history":
-                return self.send_json(STATE.analyze_previous_idle_history(
+                return self.send_json(state.analyze_previous_idle_history(
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
@@ -9758,7 +9853,7 @@ class Handler(BaseHTTPRequestHandler):
                 ))
 
             if p.path == "/api/idle-schedule-analysis":
-                return self.send_json(STATE.analyze_idle_schedule(
+                return self.send_json(state.analyze_idle_schedule(
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
@@ -9768,7 +9863,7 @@ class Handler(BaseHTTPRequestHandler):
                 ))
 
             if p.path == "/api/idle-camera-auto-analysis":
-                return self.send_json(STATE.analyze_idle_camera_auto(
+                return self.send_json(state.analyze_idle_camera_auto(
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
@@ -9785,7 +9880,7 @@ class Handler(BaseHTTPRequestHandler):
                 if after and not after.isdecimal():
                     raise DashboardError("실시간 조회 시각 형식이 올바르지 않습니다.")
                 try:
-                    result = STATE.presence_timeline(
+                    result = state.presence_timeline(
                         job_id, int(after) if after else None, q.get("deviceId", [""])[0],
                         status=q.get("mode", [""])[0] == "status",
                         check_connection=self._check_timeline_connection,
@@ -9801,7 +9896,7 @@ class Handler(BaseHTTPRequestHandler):
                 mode = q.get("mode", ["all"])[0]
                 modes_csv = q.get("modes", [""])[0]
                 modes = [x for x in modes_csv.split(",") if x]
-                rows = STATE.raw_rows_for_device(device_id, mode, modes, job_id=q.get("jobId", [""])[0])
+                rows = state.raw_rows_for_device(device_id, mode, modes, job_id=q.get("jobId", [""])[0])
                 return self.send_json({
                     "count": len(rows),
                     "rows": rows,
@@ -9819,7 +9914,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     limit = DEFAULT_LIMIT
 
-                data, filename = STATE.generate_report_html(
+                data, filename = state.generate_report_html(
                     location_id,
                     room_id,
                     start_s,
@@ -9852,7 +9947,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if p.path == "/api/export.csv":
-                data = STATE.export_csv(q.get("jobId", [""])[0])
+                data = state.export_csv(q.get("jobId", [""])[0])
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
                 self.send_header("Content-Disposition", 'attachment; filename="smartthings_sensor_report.csv"')
@@ -9866,7 +9961,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if p.path == "/api/export_raw.csv":
-                data = STATE.export_raw_csv(q.get("jobId", [""])[0])
+                data = state.export_raw_csv(q.get("jobId", [""])[0])
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
                 self.send_header("Content-Disposition", 'attachment; filename="smartthings_raw_history.csv"')
@@ -9885,12 +9980,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(e)}, 400)
         except Exception as e:
             log_error("HTTP handler", e)
+            if lan:
+                return self.send_json({"error": "서버 PC의 오류 로그를 확인하세요."}, 500)
             return self.send_json({
                 "error": f"예상하지 못한 오류: {e}",
                 "log": str(ERROR_LOG),
             }, 500)
 
     def do_POST(self):
+        if self.headers.get("X-Presence-LAN") == "1":
+            return self.send_json({"error": "저장은 서버 PC에서만 가능합니다."}, 403)
         p = urlparse(self.path)
         try:
             if p.path == "/api/presence-timeline/recording":

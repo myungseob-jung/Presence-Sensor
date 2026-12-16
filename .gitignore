@@ -33,3 +33,7 @@ __pycache__/
 /.venv/
 /.installer-cache/
 /dist/
+/.lan/
+/runtime/
+/unins*.dat
+/unins*.exe
