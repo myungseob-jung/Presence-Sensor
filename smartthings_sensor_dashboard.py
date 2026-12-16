@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -38,7 +39,7 @@ from zoneinfo import ZoneInfo
 import holidays
 
 APP_TITLE = "SmartThings 재실 센서 모니터"
-APP_VERSION = "0.1.44"
+APP_VERSION = "0.1.47"
 DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
 LIVE_HISTORY_RETENTION = timedelta(days=7)
@@ -458,6 +459,7 @@ class AutomaticEntryWindow:
 
 @dataclass
 class ReportSession:
+    principal: str = ""
     jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_report: ReportSnapshot | None = None
     report_generation: int = 0
@@ -467,8 +469,34 @@ class ReportSession:
         return any(job["status"] in ("queued", "running") and not job.get("superseded")
                    for job in self.jobs.values())
 
+    def make_job_slot(self) -> str:
+        for old_id in list(self.jobs)[:-9]:
+            if self.jobs[old_id]["status"] not in ("queued", "running"):
+                del self.jobs[old_id]
+        return uuid.uuid4().hex[:12]
+
+    def share_completed(self, snapshot: ReportSnapshot) -> dict[str, Any]:
+        # The caller holds the State lock. Only the read-only snapshot is shared.
+        existing = next((key for key, job in self.jobs.items()
+                         if job.get("serverCopy") and job.get("_snapshot") is snapshot), None)
+        if existing:
+            job_id = existing
+            self.jobs[job_id] = self.jobs.pop(job_id)
+        else:
+            job_id = self.make_job_slot()
+            result = dict(snapshot.report)
+            count = len(result["devices"])
+            self.jobs[job_id] = {
+                "status": "done", "done": count, "total": count, "message": "서버 화면 복원",
+                "result": result, "_snapshot": snapshot, "serverCopy": True,
+                "error": None, "superseded": False,
+            }
+        self.active_report = snapshot
+        return {"jobId": job_id, "result": self.jobs[job_id]["result"]}
+
 
 class State:
+    shared_only = False
     def _run_cli(self, args: list[str], timeout: int) -> str:
         return run_cli(self.cli, args, timeout, account=self.account)
 
@@ -1212,7 +1240,7 @@ class State:
         room_id: str,
     ) -> tuple[list[dict[str, Any]], list[str], str]:
         if self.inventory is None:
-            self.load_inventory()
+            raise DashboardError("먼저 SmartThings에 연결하세요.")
 
         inv = self.inventory or {"locations": [], "rooms": [], "devices": []}
         locations = inv.get("locations", [])
@@ -2236,11 +2264,11 @@ class State:
 
         warning = ""
         missing_days = set()
-        live_start = start if self.demo else max(start, self._live_history_cutoff())
+        live_start = end if self.shared_only else (start if self.demo else max(start, self._live_history_cutoff()))
         if live_start >= end:
             data = {did(device): [] for device in devices}
             query_mode = "archive"
-            query_detail = "최근 7일보다 오래된 범위 · 보관 Raw CSV 조회"
+            query_detail = "공유 센서 · 보관 Raw CSV 조회" if self.shared_only else "최근 7일보다 오래된 범위 · 보관 Raw CSV 조회"
         else:
             try:
                 data, query_mode, query_detail = self.get_history_with_incremental_cache(
@@ -2645,12 +2673,8 @@ class State:
         *, session: ReportSession | None = None,
     ) -> str:
         session = session or self.local_session
-        job_id = uuid.uuid4().hex[:12]
-
         with self.lock:
-            for old_id in list(session.jobs)[:-9]:
-                if session.jobs[old_id]["status"] not in ("queued", "running"):
-                    del session.jobs[old_id]
+            job_id = session.make_job_slot()
             cached = self._get_room_report_cache(location_id, room_id, start_s, end_s, limit)
             session.report_generation += 1
             generation = session.report_generation
@@ -4352,8 +4376,14 @@ class State:
                 limit = int(report.get("limitPerDevice") or DEFAULT_LIMIT)
                 try:
                     camera = by_id[camera_id]
-                    events = self._reference_camera_history(camera, data, start, end, limit)
-                    data = {**data, camera_id: self._camera_analysis_events(camera, events, start, limit)}
+                    if session.jobs.get(job_id, {}).get("serverCopy"):
+                        with self.raw_archive_lock:
+                            events = self._load_raw_history({camera_id}, start, end)[camera_id]
+                        data = {**data, camera_id: events}
+                        camera_warning = "다른 Room의 기준 카메라는 보관된 이력만 표시합니다."
+                    else:
+                        events = self._reference_camera_history(camera, data, start, end, limit)
+                        data = {**data, camera_id: self._camera_analysis_events(camera, events, start, limit)}
                 except (DashboardError, OSError) as e:
                     log_error("timeline external reference camera", e)
                     camera_warning = f"{external['label']} 카메라 기록 조회 실패 · 다시 조회하세요."
@@ -6305,7 +6335,11 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
   <button id="connect" class="ghost" onclick="connect()">연결 / 로그인</button>
   <button id="autoLogin" class="ghost" onclick="autoLoginConnect()">자동로그인</button>
   <button id="logoutBtn" class="ghost" onclick="logoutSmartThings()">로그아웃</button>
-  <button id="run" class="primary" onclick="startReport()">리포트 조회</button>
+  <button id="serverLatest" class="ghost" style="display:none" onclick="loadServerReport()">서버 화면 불러오기</button>
+  <button id="deviceAccessBtn" class="ghost" style="display:none" onclick="openDeviceAccess()">사용자·기기 관리</button>
+  <a id="sharedBtn" class="btn ghost" style="display:none" href="/shared/">공유 센서</a>
+  <button id="signOutBtn" style="display:none" class="ghost" onclick="signOutBrowser()">로그아웃</button>
+  <button id="run" class="primary" onclick="startReport(true)">리포트 조회</button>
   <button class="ghost" onclick="setRange(0)">오늘</button>
   <button class="ghost" onclick="setRange(7)">7일</button>
   <button class="ghost" onclick="setRange(10)">10일</button>
@@ -6801,8 +6835,111 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
   </div>
 </div>
 
+<dialog id="accessDialog" style="width:min(630px,92vw);border:1px solid #cbd5e1;border-radius:14px;padding:22px">
+  <button class="ghost" style="float:right" onclick="$('accessDialog').close()">닫기</button>
+  <h3 id="accessTitle">사용자·기기 관리</h3>
+  <button class="ghost" onclick="userAdmin('users')">연결 상태 새로고침</button>
+  <div id="accessAdmin" hidden>
+    <h3>사용자 ID와 CLI 연결</h3>
+    <p>계정 2·3은 한 사람씩 전용으로 사용하세요. 처음 연결한 뒤 해당 계정 화면에서 장소와 장치를 확인하고 승인하세요.</p>
+    <p><select id="userSlot" onchange="userAdmin('users')"><option value="2">계정 2</option><option value="3">계정 3</option></select>
+    <input id="userId" placeholder="사용자 ID (2~32자)" maxlength="32">
+    <button class="primary" id="createUser" onclick="userAdmin('create')">ID 등록</button></p>
+    <div id="userControls" hidden>
+      <p id="userState"></p>
+      <button class="primary" id="issueUser" onclick="userAdmin('ticket')">로그인 코드 발급</button>
+      <button class="ghost" id="confirmUser" onclick="userAdmin('verify')">CLI 계정 확인 및 승인</button>
+      <button class="ghost" id="toggleUser"></button>
+      <p id="issuedCode" style="color:#1246ac;font-weight:bold;word-break:break-all"></p>
+      <details><summary>기본 계정에서 공유할 센서</summary>
+      <p>선택한 센서의 보관 이력과 CSV를 이 사용자에게 공유합니다. 체크를 해제하고 저장하면 공유가 중단됩니다.</p>
+      <div id="shareOptions" style="max-height:220px;overflow:auto;display:grid;gap:6px"></div>
+      <button class="primary" onclick="userAdmin('share')">공유 설정 저장</button></details>
+    </div>
+    <p id="userFeedback" role="status"></p>
+    <details><summary>최근 접속 및 권한 변경 이력</summary>
+    <div id="userLogs" style="max-height:220px;overflow:auto"></div></details>
+    <h3>관리자 본인 기기</h3>
+    <p>로그인 화면의 ‘관리자 본인 기기 등록’에서 받은 코드를 입력하세요. 사용자에게는 위에서 발급한 로그인 코드만 전달하세요.</p>
+    <p><input id="accessCode" inputmode="numeric" maxlength="8" placeholder="8자리 코드" autocomplete="off">
+    <input id="accessName" maxlength="48" placeholder="기기 이름 (예: 작업 PC)"></p>
+    <p><button class="primary" onclick="manageDevice('approve')">등록</button></p>
+    <div id="accessList"></div>
+  </div>
+  <p id="accessMessage" role="status"></p>
+</dialog>
 <script>
 const $=id=>document.getElementById(id);let inventory=null, selectedRoomId="", rawData=[], rawRequestSeq=0, reportUiSeq=0, autoReportTimer=null;
+async function userAdmin(action){
+  const slot=Number($("userSlot").value);
+  const uid=$("userId").value.trim();
+  if(action==="verify"&&!confirm("계정 "+slot+"의 장소와 센서가 "+uid+" 본인 것인지 확인했나요?"))return;
+  if(action==="disable"&&!confirm("해당 사용자의 활성 세션을 모두 종료하고 사용을 중지할까요?"))return;
+  $("userFeedback").textContent="";
+  $("issuedCode").textContent="";
+  try{
+    const sensors=[...$("shareOptions").querySelectorAll("input:checked")].map(i=>i.value);
+    const data=await postJSON("/api/device/manage",{action,slot,uid,sensors});
+    if(Number($("userSlot").value)!==slot)return;
+    const user=data.users.find(u=>u.slot===slot);
+    $("userId").value=user?.uid||"";
+    $("userId").disabled=!!user;
+    $("createUser").hidden=!!user;
+    $("userControls").hidden=!user;
+    if(user){
+      $("userState").textContent=[user.enabled?"사용 중":"사용 중지",user.connected?"CLI 연결됨":"CLI 연결 대기",
+        user.verified?"승인 완료":"첫 연결 후 승인 필요"].join(" · ");
+      $("issueUser").disabled=!user.enabled;
+      $("confirmUser").disabled=!user.connected||!!user.verified;
+      $("toggleUser").textContent=user.enabled?"사용 중지":"다시 활성화";
+      $("toggleUser").onclick=()=>userAdmin(user.enabled?"disable":"enable");
+      if(data.code)$("issuedCode").textContent=uid+" · "+data.code+" (일회용, 10분간 유효)";
+      $("shareOptions").replaceChildren();
+      for(const sensor of data.sensors){
+        const line=document.createElement("label"),box=document.createElement("input");
+        box.type="checkbox";box.value=sensor.id;box.checked=user.grants.includes(sensor.id);
+        line.append(box,document.createTextNode(" "+sensor.label));$("shareOptions").append(line);
+      }
+      if(!data.sensors.length)$("shareOptions").textContent="기본 계정의 센서를 먼저 연결하세요.";
+    }
+    $("userLogs").replaceChildren();
+    for(const item of data.logs){
+      const line=document.createElement("p");
+      line.textContent=[item.at,item.uid,item.event,item.address].join(" · ");$("userLogs").append(line);
+    }
+    if(action!=="users")$("userFeedback").textContent="적용했습니다.";
+  }catch(e){$("userFeedback").textContent=e.message}
+}
+async function signOutBrowser(){
+  const res=await fetch("/api"+"/user",{method:"POST",headers:{"Content-Type":"application/json","X-Presence-Action":"user"},body:JSON.stringify({action:"logout"})});
+  if(res.ok)location.replace("/");else msg("로그아웃 실패. 다시 시도하세요.","warn");
+}
+async function openDeviceAccess(){
+  if(lanView)return;
+  $("accessMessage").textContent="";
+  $("accessDialog").showModal();
+  $("accessAdmin").hidden=false;
+  await Promise.all([userAdmin("users"),manageDevice("list")]);
+}
+async function manageDevice(action,id){
+  if(action==="revoke"&&!confirm("이 브라우저의 등록을 해제할까요?"))return;
+  try{
+    const result=await postJSON("/api/device/manage",{action,id,code:$("accessCode").value,
+      name:$("accessName").value});
+    $("accessList").replaceChildren();
+    for(const item of result.devices){
+      const row=document.createElement("p"),remove=document.createElement("button");
+      row.textContent=item.name+" · "+item.approved+" ";
+      remove.textContent="해제";
+      remove.className="ghost";
+      remove.onclick=()=>manageDevice("revoke",item.id);
+      row.append(remove);
+      $("accessList").append(row);
+    }
+    $("accessCode").value=$("accessName").value="";
+    $("accessMessage").textContent=action==="list"?"":action==="approve"?"기기를 등록했습니다.":"등록을 해제했습니다.";
+  }catch(e){$("accessMessage").textContent=e.message;}
+}
 const DEFAULT_DEVICE_LIMIT=2000;
 const DASHBOARD_VIEW_KEY="smartthings_sensor_dashboard_view_v166";
 const DEVICE_LIMIT_DEFAULT_MIGRATION_KEY="smartthings_sensor_dashboard_limit_default_v2000";
@@ -6897,15 +7034,18 @@ function setRange(back){
   updateDeviceLimitUsage(null);
 }
 setRange(0);
-function msg(t,type="info"){$("message").innerHTML=t?`<div class="msg ${type}">${esc(t)}</div>`:""}function busy(x){$("connect").disabled=x;$("autoLogin").disabled=x;$("logoutBtn").disabled=x;$("run").disabled=x}
-async function getJSON(url,signal){let r;try{r=await fetch(url,{cache:"no-store",signal})}catch(e){throw new Error("Python 서버 연결이 끊겼습니다.")}let j={};try{j=await r.json()}catch(e){throw new Error("서버 응답 해석 실패")}if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);return j}
+function msg(t,type="info"){$("message").innerHTML=t?`<div class="msg ${type}">${esc(t)}</div>`:""}function busy(x){$("serverLatest").disabled=x;$("connect").disabled=x;$("autoLogin").disabled=x;$("logoutBtn").disabled=x;$("run").disabled=x}
+async function getJSON(url,signal){let r;try{r=await fetch(url,{cache:"no-store",signal})}catch(e){throw new Error("Python 서버 연결이 끊겼습니다.")}if(lanView&&(r.status===401||(sharedOnly&&r.status===403)))window.location.replace("/");
+let j={};try{j=await r.json()}catch(e){throw new Error("서버 응답 해석 실패")}if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);return j}
 async function status(){
   try{
     const s=await getJSON("/api/status");
     if(s.lan){
-      $("status").textContent="사내망 조회 전용 · V"+s.appVersion+" · "+s.archiveStatus;
+      $("status").textContent=(s.deviceRole==="owner"?"내 기기":"일반 사용자")+" · "+(s.deviceName||"사내망")+" · V"+s.appVersion+" · "+s.archiveStatus;
+      if(lanUser&&!sharedOnly)$("sharedBtn").style.display=s.hasShared?"inline-flex":"none";
       return;
     }
+    if(s.manageDevices)$("deviceAccessBtn").style.display="inline-flex";
     for(const slot of [s,...(s.additionalAccounts||[])]){
       const badge=$("accountStatus"+slot.account);
       if(badge)badge.textContent=slot.archiveStatus;
@@ -6934,6 +7074,7 @@ async function status(){
   }
 }
 function scheduleAutoReport(){
+  ++reportUiSeq;
   if(autoReportTimer) clearTimeout(autoReportTimer);
   autoReportTimer=setTimeout(()=>{
     autoReportTimer=null;
@@ -7034,11 +7175,52 @@ async function connect(){
   }
 }
 
+async function loadServerReport(){
+  if(!lanView)return;
+  clearTimeout(autoReportTimer);
+  const seq=++reportUiSeq;
+  const fields=()=>["location","start","end","limit"].map(id=>$(id).value).join("|");
+  const initial=fields();
+  busy(true);
+  try{
+    const {result:r,jobId}=await getJSON("/api/report/server-latest");
+    if(seq!==reportUiSeq||fields()!==initial)return;
+    if(!r){
+      msg("서버 PC에 완료된 리포트가 없습니다. Room을 선택해 조회하세요.","info");
+      return;
+    }
+    const room=inventory?.rooms.find(x=>x.locationId===r.selectedLocationId&&x.roomId===r.selectedRoomId);
+    if(!room||!inventory.locations.some(x=>x.locationId===r.selectedLocationId)){
+      msg("서버 목록 새로고침 후 다시 불러오세요.","warn");
+      return;
+    }
+    $("location").value=r.selectedLocationId;
+    $("start").value=r.requestedStartDate;
+    $("end").value=r.requestedEndDate;
+    $("limit").value=r.limitPerDevice;
+    updateTestPeriod();
+    locationChanged(false);
+    const button=[...document.querySelectorAll(".room-btn")].find(b=>b.dataset.id===room.roomId);
+    selectRoom(room.roomId,button,room.name,false);
+    $("progressBox").style.display="none";
+    render({...r,jobId,serverCopy:true});
+    saveDashboardView();
+    const note="서버 PC의 최근 완료 리포트 · 생성 "+r.generatedAt+" · 최신 데이터는 리포트 조회를 누르세요.";
+    msg(r.warning?note+" · "+r.warning:note,r.warning?"warn":"info");
+  }catch(e){
+    if(seq===reportUiSeq)msg("서버 화면을 불러오지 못했습니다. "+e.message,"warn");
+  }finally{
+    if(seq===reportUiSeq)busy(false);
+  }
+}
+
 async function autoLoginConnect(){
   busy(true);
   if(lanView){
     try{
       await applyInventory(await getJSON("/api/inventory/current"),"서버 목록 연결");
+      if(!autoReportTimer&&!sharedOnly)await loadServerReport();
+      if(sharedOnly)msg("공유 센서 · Room을 선택하거나 리포트 조회를 누르세요. 저장된 이력만 표시합니다.","info");
     }catch(e){msg(e.message,"warn");}
     finally{busy(false);}
     return;
@@ -9480,7 +9662,17 @@ setupRawFilters(r);
 void loadPresenceTimeline(r);
 resetIdleAnalysisForReport(r);
 watchCameraPreparation(r)}
-async function startReport(){
+async function startReport(manual=false){
+  clearTimeout(autoReportTimer);
+  autoReportTimer=null;
+  const previous=lastReportResult;
+  if(manual&&previous?.serverCopy&&idleReportIsSelected()&&
+     $("start").value===previous.requestedStartDate&&$("end").value===previous.requestedEndDate){
+    const now=localDT(new Date());
+    if(now>$("end").value&&new Date(now)-new Date($("start").value)<=31*86400000){
+      $("end").value=now;
+    }
+  }
   updateTestPeriod();
   if(!$("location").value||!selectedRoomId){
     msg("먼저 장소와 Room을 선택하세요.","warn");
@@ -9684,10 +9876,21 @@ async function heartbeat(){
   }
 }
 const lanView=/*LAN_VIEW*/false;
+const lanUser=/*LAN_USER*/false,sharedOnly=/*SHARED_ONLY*/false;
+if(lanUser){
+  $("signOutBtn").style.display="inline-flex";
+  if(sharedOnly||/*HAS_SHARED*/false)$("sharedBtn").style.display="inline-flex";
+  if(sharedOnly){
+    $("sharedBtn").href="/";$("sharedBtn").textContent="내 센서";
+    $("reportHtmlBtn").style.display=$("reportExtraBtn").style.display="none";
+    document.querySelector(".idle-box").style.display="none";
+  }
+}
 if(lanView){
   document.body.classList.add("lan-view");
   $("connect").style.display=$("logoutBtn").style.display="none";
   $("autoLogin").textContent="서버 목록 새로고침";
+  if(!sharedOnly)$("serverLatest").style.display="inline-flex";
 }
 status();
 setupPresenceTimeline();
@@ -9751,6 +9954,314 @@ setInterval(heartbeat,5000);
 setInterval(status,30000);
 </script></body></html>
 '''
+
+
+LOGIN_PAGE = r"""<!doctype html><html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>재실 센서 · 로그인</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6fa;color:#132a47;font:15px/1.6 'Malgun Gothic',sans-serif}
+main{width:min(440px,94vw);margin:8vh auto;padding:28px;background:white;border-radius:18px;box-shadow:0 8px 24px #14346a10}
+h1{font-size:23px;margin:6px 0 20px}small{font-weight:700;color:#2867da;letter-spacing:1px}
+input,button{font:inherit;padding:10px 12px;border-radius:8px;border:1px solid #dce3ec;width:100%;margin:5px 0 13px}
+button{cursor:pointer;background:#2464d9;color:white;font-weight:bold;border:0}
+.secondary{background:#edf2fa;color:#284973}p{color:#52657d}strong{font-size:30px;letter-spacing:4px}
+#notice{color:#aa4400}details{border-top:1px solid #dde4ee;padding-top:16px}summary{cursor:pointer}
+</style><main><small>PRESENCE SENSOR</small><h1>재실 센서 모니터</h1>
+<section id="guest" hidden>
+<form id="login"><label>사용자 ID<input id="uid" autocomplete="username" maxlength="32" required></label>
+<label>일회용 로그인 코드<input type="password" id="code" autocomplete="one-time-code" required maxlength="16"></label>
+<button>내 SmartThings 계정 연결</button></form>
+<p>서버 관리자에게 ID와 10분간 유효한 코드를 받으세요. Samsung 비밀번호는 여기에 입력하지 마세요.</p>
+<details><summary>관리자 본인 기기 등록</summary><p>서버 PC 기본 계정의 사용자·기기 관리에서 아래 코드를 등록하세요.</p>
+<button class="secondary" id="pair">등록 코드 받기</button><strong id="number"></strong></details>
+</section>
+<section id="waiting" hidden><p id="state"></p><button id="retry">CLI 연결 다시 시도</button>
+<button id="exit" class="secondary">이 기기 로그아웃</button></section>
+<p id="notice" role="alert"></p></main>
+<script>
+const el=id=>document.getElementById(id);
+async function request(path,body){
+ const r=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json","X-Presence-Action":"user"},body:JSON.stringify(body)}:{cache:"no-store"});
+ const obj=await r.json();if(!r.ok)throw Error(obj.error||"요청 실패");return obj;
+}
+async function check(){
+ const s=await request("/api/user/status");
+ if(s.ready){location.replace("/");return}
+ el("guest").hidden=s.owner||s.signedIn;
+ el("waiting").hidden=!el("guest").hidden;
+ el("exit").hidden=!s.signedIn;
+ el("retry").hidden=!s.signedIn||s.busy||s.connected;
+ el("state").textContent=s.owner?"서버 PC에서 기본 SmartThings 계정에 연결하면 자동으로 열립니다.":
+ s.connected?"CLI 연결 완료. 관리자가 서버 PC에서 연결된 계정을 확인하면 화면이 열립니다.":
+ s.busy?"서버 PC에 열린 Samsung 로그인 창에서 본인 계정을 인증하세요. 인증이 완료되면 자동으로 확인합니다.":
+ "배정된 CLI 계정의 연결이 필요합니다. 서버 PC에서 인증할 준비가 되면 다시 시도하세요.";
+}
+async function act(action){
+ el("notice").textContent="";
+ try{
+ if(action==="pair"){el("number").textContent=(await request("/api/device/pair")).code;return}
+ await request("/api/user",{action,uid:el("uid").value,code:el("code").value});
+ el("code").value="";await check();
+ }catch(e){el("notice").textContent=e.message}
+}
+el("login").onsubmit=e=>{e.preventDefault();act("login")};
+el("retry").onclick=()=>act("connect");el("exit").onclick=()=>act("logout");el("pair").onclick=()=>act("pair");
+async function poll(){try{await check()}catch(e){el("notice").textContent=e.message}setTimeout(poll,4000)}
+poll();
+</script></html>"""
+
+
+class SharedSensors(State):
+    """A per-user view of only the selected sensors in the owner's saved CSV."""
+    shared_only = True
+
+    def __init__(self, owner, inventory, slot, allowed):
+        super().__init__(account=slot)
+        self.cli = None
+        self.owner = owner
+        self.source_inventory = inventory
+        self.allowed = allowed
+        self.archive_status = "관리자가 공유한 센서 · 저장 이력"
+        devices = [d for d in inventory["devices"] if did(d) in allowed]
+        rooms = [dict(r, deviceCount=sum(d.get("roomId") == r["roomId"] for d in devices))
+                 for r in inventory["rooms"] if any(d.get("roomId") == r["roomId"] for d in devices)]
+        locations = [dict(loc, roomCount=sum(r["locationId"] == loc["locationId"] for r in rooms),
+                          deviceCount=sum(d.get("locationId") == loc["locationId"] for d in devices))
+                     for loc in inventory["locations"] if any(r["locationId"] == loc["locationId"] for r in rooms)]
+        self.inventory = dict(locations=locations, rooms=rooms, devices=devices)
+
+    def _archive_and_merge_history(self, data, start, end, per_device_limit, missing_days=None):
+        with self.owner.raw_archive_lock:
+            rows = self.owner._load_raw_history(set(data) & self.allowed, start, end, missing_days=missing_days)
+        return rows, sum(map(len, rows.values()))
+
+    def _camera_room_config(self, *args):
+        return {}
+
+    def _prepare_report_camera(self, *args):
+        pass
+
+    def _get_room_report_cache(self, *args):
+        # Reload the allowed CSV on an explicit refresh.
+        return None
+
+
+class DeviceAccess:
+    """Browser approvals survive server restarts. Pairing codes expire in memory."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.pending = {}
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS devices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, digest TEXT UNIQUE NOT NULL,
+                name TEXT NOT NULL, approved TEXT NOT NULL)""")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS users(
+                    slot INTEGER PRIMARY KEY CHECK(slot IN (2,3)), uid TEXT NOT NULL UNIQUE,
+                    enabled INTEGER NOT NULL DEFAULT 1, verified INTEGER NOT NULL DEFAULT 0,
+                    grants TEXT NOT NULL DEFAULT '[]', ticket TEXT, deadline REAL);
+                CREATE TABLE IF NOT EXISTS web_sessions(
+                    digest TEXT PRIMARY KEY, slot INTEGER NOT NULL, expires REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS access_log(
+                    id INTEGER PRIMARY KEY, at TEXT, uid TEXT, event TEXT, address TEXT);
+            """)
+        self.shared = {}
+        self.connecting = set()
+
+    @staticmethod
+    def audit(db, uid, event, address=""):
+        db.execute("INSERT INTO access_log(at,uid,event,address) VALUES(?,?,?,?)",
+                   (datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"), uid, event, address[:64]))
+        db.execute("DELETE FROM access_log WHERE id <= (SELECT max(id)-5000 FROM access_log)")
+
+    def log(self, uid, event, address):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            self.audit(db, uid, event, address)
+
+    def admin(self, data):
+        action = data.get("action")
+        slot = data.get("slot")
+        uid = str(data.get("uid", "")).strip()
+        if action != "users" and (type(slot) is not int or slot not in EXTRA_ACCOUNTS):
+            raise DashboardError("계정 2 또는 3을 선택하세요.")
+        devices = (STATE.inventory or {}).get("devices", [])
+        catalog = [{"id": did(d), "label": " / ".join(str(x or "-") for x in
+                    (d.get("locationName"), d.get("roomName"), label(d)))} for d in devices]
+        result = {"sensors": catalog}
+        with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            if action != "users":
+                user = db.execute("SELECT * FROM users WHERE slot=?", (slot,)).fetchone()
+                if action == "create":
+                    if not re.fullmatch(r"[가-힣A-Za-z0-9_.-]{2,32}", uid) or user or db.execute(
+                            "SELECT 1 FROM users WHERE uid=?", (uid,)).fetchone():
+                        raise DashboardError("사용하지 않은 계정과 고유 ID(2~32자)를 입력하세요.")
+                    db.execute("INSERT INTO users(slot,uid) VALUES(?,?)", (slot, uid))
+                elif not user:
+                    if action == "disconnect":
+                        return {}
+                    raise DashboardError("먼저 사용자 ID를 등록하세요.")
+                else:
+                    uid = user["uid"]
+                    if action == "ticket" and user["enabled"]:
+                        code = secrets.token_hex(8)
+                        db.execute("UPDATE users SET ticket=?, deadline=? WHERE slot=?",
+                                   (self.digest(code), time.time()+600, slot))
+                        result["code"] = code
+                    elif action == "verify" and EXTRA_ACCOUNTS[slot].inventory is not None:
+                        db.execute("UPDATE users SET verified=1 WHERE slot=?", (slot,))
+                    elif action in ("disable", "enable", "disconnect"):
+                        db.execute("DELETE FROM web_sessions WHERE slot=?", (slot,))
+                        db.execute("UPDATE users SET enabled=?,ticket=NULL,verified=? WHERE slot=?",
+                                   (user["enabled"] if action == "disconnect" else int(action == "enable"),
+                                    0 if action == "disconnect" else user["verified"], slot))
+                    elif action == "share":
+                        selected = data.get("sensors")
+                        if (not isinstance(selected, list) or not all(isinstance(x, str) for x in selected)
+                                or not set(selected) <= {d["id"] for d in catalog}):
+                            raise DashboardError("현재 기본 계정의 센서를 선택하세요.")
+                        db.execute("UPDATE users SET grants=? WHERE slot=?", (json.dumps(sorted(set(selected))), slot))
+                    else:
+                        raise DashboardError("사용자 활성화 상태와 CLI 연결을 확인하세요.")
+                if action in ("disable", "share", "disconnect"):
+                    self.shared.pop(slot, None)
+                events = {"create":"ID 등록", "ticket":"코드 발급", "verify":"CLI 승인",
+                          "share":"공유 변경", "disable":"사용 중지", "enable":"활성화", "disconnect":"CLI 해제"}
+                self.audit(db, uid, events[action], "서버 PC")
+            result["users"] = []
+            for row in db.execute("SELECT slot,uid,enabled,verified,grants FROM users ORDER BY slot"):
+                state = EXTRA_ACCOUNTS[row["slot"]]
+                result["users"].append(dict(dict(row), grants=json.loads(row["grants"]),
+                                            connected=state.inventory is not None))
+            result["logs"] = [dict(r) for r in db.execute(
+                "SELECT at,uid,event,address FROM access_log ORDER BY id DESC LIMIT 60")]
+        return result
+
+    @staticmethod
+    def digest(token):
+        return hashlib.sha256(token.encode()).hexdigest()
+
+    def login(self, data, address):
+        uid = str(data.get("uid", "")).strip()[:32]
+        code = str(data.get("code", "")).strip()
+        token = secrets.token_hex(32)
+        with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+            now = time.time()
+            db.execute("DELETE FROM web_sessions WHERE expires<=?", (now,))
+            row = db.execute("SELECT slot FROM users WHERE uid=? AND enabled=1 AND ticket=? AND deadline>?",
+                             (uid, self.digest(code), now)).fetchone()
+            if row:
+                db.execute("UPDATE users SET ticket=NULL WHERE slot=?", row)
+                db.execute("INSERT INTO web_sessions VALUES(?,?,?)", (self.digest(token),row[0],now+43200))
+            self.audit(db, uid, "로그인" if row else "로그인 실패", address)
+        if not row:
+            raise DashboardError("사용자 ID와 일회용 코드를 확인하세요.")
+        return token
+
+    def principal(self, token):
+        if not re.fullmatch("[0-9a-f]{64}", token):
+            return None
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            return db.execute("""SELECT u.slot,uid,verified,grants FROM web_sessions s
+                JOIN users u ON u.slot=s.slot WHERE u.enabled=1 AND s.digest=? AND s.expires>?""",
+                (self.digest(token),time.time())).fetchone()
+
+    def sign_out(self, token, address):
+        user = self.principal(token)
+        if user:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute("DELETE FROM web_sessions WHERE digest=?", (self.digest(token),))
+                self.audit(db, user["uid"], "로그아웃", address)
+
+    def connect(self, user, address):
+        slot = user["slot"]
+        state = EXTRA_ACCOUNTS[slot]
+        with self.lock:
+            if state.inventory is not None or slot in self.connecting or state.login_lock.locked():
+                return
+            if self.connecting:
+                raise DashboardError("다른 CLI 인증이 진행 중입니다. 잠시 후 다시 시도하세요.")
+            self.connecting.add(slot)
+        def run():
+            try:
+                self.log(user["uid"], "CLI 연결 시작", address)
+                state.load_inventory()
+                self.log(user["uid"], "CLI 연결 완료", address)
+            except Exception as exc:
+                log_error(f"CLI slot {slot}", exc)
+                self.log(user["uid"], "CLI 연결 실패", address)
+            finally:
+                with self.lock:
+                    self.connecting.discard(slot)
+        threading.Thread(target=run, daemon=True).start()
+
+    def shared_view(self, user):
+        inventory = STATE.inventory
+        allowed = frozenset(json.loads(user["grants"]))
+        slot = user["slot"]
+        if not inventory or not allowed:
+            return None
+        with self.lock:
+            view = self.shared.get(slot)
+            if not view or view.source_inventory is not inventory or view.allowed != allowed:
+                view = self.shared[slot] = SharedSensors(STATE, inventory, slot, allowed)
+            return view if view.inventory["rooms"] else None
+
+    def identify(self, token):
+        if not re.fullmatch("[0-9a-f]{64}", token):
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT name FROM devices WHERE digest=?", (digest,)).fetchone()
+            return row[0] if row else None
+
+    def pair(self, token):
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with self.lock:
+            now = time.monotonic()
+            self.pending = {k: v for k, v in self.pending.items() if v[1] > now}
+            for code, (key, _) in self.pending.items():
+                if key == digest:
+                    return code, token
+            if len(self.pending) >= 128:
+                raise DashboardError("등록 요청이 많습니다. 잠시 후 다시 시도하세요.")
+            token = secrets.token_hex(32)
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            while True:
+                code = f"{secrets.randbelow(100000000):08d}"
+                if code not in self.pending:
+                    self.pending[code] = (digest, now + 600)
+                    return code, token
+
+    def manage(self, data):
+        with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+            action = data.get("action")
+            if action == "approve":
+                name = str(data.get("name") or "").strip()
+                code = str(data.get("code", "")).strip()
+                if not 1 <= len(name) <= 48:
+                    raise DashboardError("기기 이름을 확인하세요.")
+                entry = self.pending.get(code)
+                if not entry or entry[1] <= time.monotonic():
+                    raise DashboardError("등록 코드가 올바르지 않거나 만료됐습니다.")
+                db.execute("INSERT INTO devices(digest,name,approved) VALUES (?,?,?)",
+                           (entry[0], name, datetime.now(KST).strftime("%Y-%m-%d %H:%M")))
+                self.audit(db, name, "본인 기기 승인", "서버 PC")
+                del self.pending[code]
+            elif action == "revoke" and type(data.get("id")) is int:
+                existing = db.execute("SELECT name FROM devices WHERE id=?", (data["id"],)).fetchone()
+                if existing:
+                    self.audit(db, existing[0], "본인 기기 해제", "서버 PC")
+                db.execute("DELETE FROM devices WHERE id=?", (data["id"],))
+            elif action != "list":
+                raise DashboardError("기기 관리 요청을 확인하세요.")
+            db.row_factory = sqlite3.Row
+            return {"devices": [dict(row) for row in db.execute(
+                "SELECT id,name,approved FROM devices ORDER BY id DESC")]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -9821,19 +10332,68 @@ class Handler(BaseHTTPRequestHandler):
             pass
         raise ConnectionAbortedError("실시간 측정을 중지했습니다.")
 
+    def user_token(self):
+        try:
+            return SimpleCookie(self.headers.get("Cookie", ""))["ps_user"].value
+        except (CookieError, KeyError):
+            return ""
+
+    def lan_identity(self, devices):
+        token = self.device_token()
+        name = devices.identify(token)
+        if name:
+            self.principal_key = devices.digest(token)
+            return name, None, STATE
+        token = self.user_token()
+        user = devices.principal(token)
+        if user:
+            self.principal_key = devices.digest(token)
+            return user["uid"], user, EXTRA_ACCOUNTS.get(user["slot"])
+        return None, None, None
+
+    def user_action(self):
+        devices = getattr(self.server, "device_access", None)
+        if not devices or self.headers.get("X-Presence-Action") != "user":
+            return self.send_json({"error": "잘못된 요청입니다."}, 403)
+        address = self.headers.get("X-Presence-Client", "")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 1024:
+                raise ValueError()
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError()
+            name, user, state = self.lan_identity(devices)
+            if data.get("action") == "login" and not state:
+                self.new_user = devices.login(data, address)
+                user = devices.principal(self.new_user)
+                if user:
+                    devices.connect(user, address)
+            elif data.get("action") == "logout" and user:
+                devices.sign_out(self.user_token(), address)
+                self.new_user = ""
+            elif data.get("action") == "connect" and user:
+                devices.connect(user, address)
+            else:
+                return self.send_json({"error": "계정 변경은 서버 PC에서만 가능합니다."}, 403)
+            return self.send_json({"ok": True})
+        except (ValueError, DashboardError) as e:
+            return self.send_json({"error": str(e) if isinstance(e, DashboardError) else "요청 형식 오류"}, 400)
+
     def lan_view(self, *, create: bool) -> ReportSession:
+        self.view_cookie = "ps_shared" if self.view_state.shared_only else "ps_view"
         try:
             cookies = SimpleCookie(self.headers.get("Cookie", ""))
-            key = cookies["ps_view"].value if "ps_view" in cookies else ""
+            key = cookies[self.view_cookie].value if self.view_cookie in cookies else ""
         except CookieError:
             key = ""
         now = time.monotonic()
-        with STATE.lock:
-            views = STATE.lan_views
+        with self.view_state.lock:
+            views = self.view_state.lan_views
             for old, (seen, session) in list(views.items()):
                 if now - seen > 1800 and not session.running():
                     del views[old]
-            if key in views:
+            if key in views and views[key][1].principal == self.principal_key:
                 session = views[key][1]
             elif not create:
                 raise DashboardError("조회 세션이 만료되었습니다. 리포트를 다시 조회하세요.")
@@ -9842,7 +10402,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise DashboardError("사내망 조회 사용자가 많습니다. 잠시 후 다시 시도하세요.")
                 key = uuid.uuid4().hex
                 self.new_view = key
-                session = ReportSession()
+                session = ReportSession(principal=self.principal_key)
             views[key] = (now, session)
             return session
 
@@ -9853,9 +10413,28 @@ class Handler(BaseHTTPRequestHandler):
             raise DashboardError("장치별 조회 상한은 숫자로 입력하세요.")
         return max(100, min(MAX_DEVICE_HISTORY, int(values[0])))
 
+    def device_token(self):
+        try:
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+            return cookies["ps_device"].value if "ps_device" in cookies else ""
+        except CookieError:
+            return ""
+
+    def can_manage_devices(self):
+        host = self.headers.get("Host", "")
+        return (getattr(self.server, "device_access", None) is not None
+                and self.client_address[0] == "127.0.0.1"
+                and self.headers.get("X-Presence-LAN") != "1"
+                and host in (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"))
+
     def end_headers(self):
+        if hasattr(self, "new_user"):
+            age = 43200 if self.new_user else 0
+            self.send_header("Set-Cookie", f"ps_user={self.new_user}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}")
+        if getattr(self, "new_device", None):
+            self.send_header("Set-Cookie", f"ps_device={self.new_device}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
         if getattr(self, "new_view", None):
-            self.send_header("Set-Cookie", f"ps_view={self.new_view}; Path=/; HttpOnly; SameSite=Strict")
+            self.send_header("Set-Cookie", f"{self.view_cookie}={self.new_view}; Path=/; HttpOnly; SameSite=Strict")
         super().end_headers()
 
     def account_route(self, parsed):
@@ -9867,6 +10446,8 @@ class Handler(BaseHTTPRequestHandler):
         return EXTRA_ACCOUNTS.get(int(match[1])), parsed._replace(path=match[2])
 
     def do_GET(self):
+        if self.client_address[0] != "127.0.0.1":
+            return self.send_json({"error": "LAN 프록시로 접속하세요."}, 403)
         p = urlparse(self.path)
         q = parse_qs(p.query)
         lan = self.headers.get("X-Presence-LAN") == "1"
@@ -9886,16 +10467,64 @@ class Handler(BaseHTTPRequestHandler):
         session = None
         interactive = False
         try:
-            if lan:
-                if p.path in ("/api/connect", "/api/logout"):
-                    return self.send_json({"error": "계정 관리는 서버 PC에서만 가능합니다."}, 403)
-                if p.path == "/api/status":
-                    return self.send_json({"lan": True, "appVersion": APP_VERSION,
-                                           "archiveStatus": STATE.archive_status})
-                if p.path == "/api/health":
-                    return self.send_json({"ok": True, "lan": True})
             if p.path == "/favicon.ico":
                 return self.send_bytes(204, b"", "image/x-icon")
+            if lan:
+                if p.path == "/api/health":
+                    return self.send_json({"ok": True, "lan": True})
+                if p.path in ("/api/connect", "/api/logout"):
+                    return self.send_json({"error": "계정 관리는 서버 PC에서만 가능합니다."}, 403)
+                devices = getattr(self.server, "device_access", None)
+                if devices is None:
+                    return self.send_json({"error": "접근 관리 준비 중입니다."}, 503)
+                name, user, state = self.lan_identity(devices)
+                address = self.headers.get("X-Presence-Client", "")
+                if p.path == "/api/device/pair" and state is None:
+                    code, self.new_device = devices.pair(self.device_token())
+                    return self.send_json({"code": code})
+                connected = state is not None and state.inventory is not None
+                ready = connected and (user is None or bool(user["verified"]))
+                if p.path == "/api/user/status":
+                    return self.send_json({"ready": ready, "signedIn": user is not None, "connected": connected,
+                                           "owner": state is STATE, "busy": bool(user and (
+                                               user["slot"] in devices.connecting or state.login_lock.locked()))})
+                if not ready:
+                    if p.path == "/":
+                        devices.log(name or "미인증", "로그인 화면", address)
+                        return self.send_bytes(200, LOGIN_PAGE.encode(), "text/html; charset=utf-8")
+                    return self.send_json({"error": "인증 또는 CLI 연결이 필요합니다."}, 401)
+                shared = p.path.startswith("/shared/")
+                if shared:
+                    state = devices.shared_view(user) if user else None
+                    if not state:
+                        return self.send_json({"error": "공유된 센서가 없습니다."}, 403)
+                    p = p._replace(path=p.path[len("/shared"):])
+                    if p.path not in ("/", "/api/status", "/api/health", "/api/inventory/current",
+                                      "/api/report/start", "/api/report/job", "/api/report/server-latest",
+                                      "/api/raw", "/api/export.csv", "/api/export_raw.csv",
+                                      "/api/presence-timeline", "/api/camera-config"):
+                        return self.send_json({"error": "공유 센서 조회만 가능합니다."}, 403)
+                    if p.path == "/api/presence-timeline" and ("after" in q or "mode" in q):
+                        return self.send_json({"error": "공유 센서 실시간 추적은 지원하지 않습니다."}, 403)
+                    if p.path == "/api/health":
+                        return self.send_json({"ok": True, "lan": True})
+                self.view_state = state
+                if p.path == "/":
+                    devices.log(name, "공유 화면" if shared else "접속", address)
+                if p.path == "/api/status":
+                    if user is None:
+                        self.new_device = self.device_token()
+                    return self.send_json({"lan": True, "appVersion": APP_VERSION,
+                                           "deviceRole": "user" if user else "owner",
+                                           "hasShared": bool(user and json.loads(user["grants"])),
+                                           "deviceName": name, "archiveStatus": state.archive_status})
+                if p.path == "/api/report/server-latest":
+                    with state.lock:
+                        snapshot = state.local_session.active_report
+                        result = {"result": None}
+                        if state.inventory is not None and snapshot is not None:
+                            result = self.lan_view(create=True).share_completed(snapshot)
+                    return self.send_json(result)
             if p.path not in {
                 "/", "/api/status", "/api/health", "/api/connect", "/api/logout",
                 "/api/report-extra", "/api/camera-config", "/api/camera-events",
@@ -9924,6 +10553,13 @@ class Handler(BaseHTTPRequestHandler):
                         "</head>", "<style>.lan-view :is(#extraSaveBtn,#cameraConfigSaveBtn,"
                         "#cameraUnlinkBtn,#timelineLive,[data-idle-review]){display:none!important}"
                         "</style></head>")
+                    if user:
+                        page = page.replace("/*LAN_USER*/false", "true")
+                        page = page.replace("smartthings_sensor_dashboard_", f"user{user['slot']}_dashboard_")
+                        page = page.replace("/*HAS_SHARED*/false", "true" if json.loads(user["grants"]) else "false")
+                    if shared:
+                        page = page.replace("/api/", "/shared/api/").replace("/*SHARED_ONLY*/false", "true")
+                        page = page.replace("dashboard_view_", "shared_view_")
                 elif EXTRA_ACCOUNTS and self.client_address[0] == "127.0.0.1":
                     if state.account != 1:
                         prefix = f"/accounts/{state.account}"
@@ -9945,6 +10581,7 @@ class Handler(BaseHTTPRequestHandler):
             if p.path == "/api/status":
                 result = state.status()
                 result["account"] = state.account
+                result["manageDevices"] = state is STATE and self.can_manage_devices()
                 if self.client_address[0] == "127.0.0.1":
                     result["additionalAccounts"] = [
                         {"account": n, "archiveStatus": slot.archive_status, "inventoryLoaded": slot.inventory is not None,
@@ -9993,14 +10630,19 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "appVersion": APP_VERSION,
                     "sourceHash": APP_SOURCE_HASH,
+                    "lanAuthRequired": getattr(self.server, "device_access", None) is not None,
                     "demo": state.demo,
                     "time": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
                 })
             if p.path == "/api/connect":
+                if state.account != 1 and q.get("auth") == ["fresh"]:
+                    self.disconnect_slot(state)
                 auth_mode = q.get("auth", ["session"])[0]
                 return self.send_json(state.load_inventory(force_login=(auth_mode == "fresh")))
 
             if p.path == "/api/logout":
+                if state.account != 1:
+                    self.disconnect_slot(state)
                 return self.send_json(state.logout())
             if p.path == "/api/report/start":
                 location_id = q.get("location", [""])[0]
@@ -10192,13 +10834,39 @@ class Handler(BaseHTTPRequestHandler):
                 with state.lock:
                     state.interactive_requests -= 1
 
+    def disconnect_slot(self, state):
+        devices = getattr(self.server, "device_access", None)
+        if devices:
+            devices.admin({"action": "disconnect", "slot": state.account})
+
     def do_POST(self):
+        if self.client_address[0] != "127.0.0.1":
+            return self.send_json({"error": "LAN 프록시로 접속하세요."}, 403)
         if self.headers.get("X-Presence-LAN") == "1":
+            if self.path == "/api/user":
+                return self.user_action()
             return self.send_json({"error": "저장은 서버 PC에서만 가능합니다."}, 403)
         state, p = self.account_route(urlparse(self.path))
         if state is None:
             return self.send_json({"error": "Not Found"}, 404)
         try:
+            if p.path == "/api/device/manage":
+                if (state is not STATE or not self.can_manage_devices()
+                        or self.headers.get("Origin") != "http://" + self.headers.get("Host", "")):
+                    return self.send_json({"error": "서버 PC 기본 계정에서만 관리할 수 있습니다."}, 403)
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if self.headers.get_content_type() != "application/json" or not 0 < length <= 65536:
+                        raise ValueError
+                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if not isinstance(data, dict):
+                        raise ValueError
+                except ValueError:
+                    raise DashboardError("기기 관리 요청을 확인하세요.")
+                manager = self.server.device_access
+                if data.get("action") not in ("list", "approve", "revoke"):
+                    return self.send_json(manager.admin(data))
+                return self.send_json(manager.manage(data))
             if p.path == "/api/presence-timeline/recording":
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
@@ -10315,6 +10983,8 @@ def main():
     if not a.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
+    if not a.demo and a.host in ("127.0.0.1", "localhost"):
+        srv.device_access = DeviceAccess(BASE_DIR / "lan_devices.sqlite3")
     STATE.start_raw_archive_scheduler()
     if not a.demo and a.host in ("127.0.0.1", "localhost"):
         for number in (2, 3):

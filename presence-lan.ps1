@@ -16,25 +16,16 @@ if (![IO.Path]::IsPathRooted($Nginx)) { $Nginx = Join-Path $PSScriptRoot $Nginx 
 $Nginx = (Resolve-Path -LiteralPath $Nginx).Path
 $ip = [string]$config.serverIp
 $port = [int]$config.webPort
-$network = [string]$config.allowedNetwork
 $adapter = [string]$config.interfaceAlias
 function Test-PrivateIPv4([string]$Address) {
     if ($Address -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)') { return $false }
     try { return ([IPAddress]$Address).ToString() -ceq $Address } catch { return $false }
 }
-$parts = $network.Split('/')
 if (!(Test-PrivateIPv4 $ip) -or $port -lt 1024 -or $port -gt 65535 -or $port -eq 8765 -or
-    !$adapter -or [WildcardPattern]::ContainsWildcardCharacters($adapter) -or
-    $parts.Count -ne 2 -or !(Test-PrivateIPv4 $parts[0]) -or $parts[1] -notmatch '^(1[6-9]|2[0-9]|3[0-2])$') {
-    throw 'Check private IPv4 address, adapter, web port and /16 to /32 LAN range in .lan/config.json.'
+    !$adapter -or [WildcardPattern]::ContainsWildcardCharacters($adapter)) {
+    throw 'Check private IPv4 address, adapter and web port in .lan/config.json.'
 }
-$addresses = @($network)
-foreach ($client in $config.allowedClients) {
-    if ($client -isnot [string] -or !(Test-PrivateIPv4 $client)) {
-        throw 'allowedClients must contain individual private IPv4 addresses.'
-    }
-    if ($client -notin $addresses) { $addresses += $client }
-}
+$addresses = @('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16')
 if ($Action -eq 'Firewall') {
     $scope = @{
         Name=$rule; Direction='Inbound'; Action='Allow'; Program=$Nginx; Protocol='TCP'
@@ -62,14 +53,15 @@ try {
         return
     }
     $template = Get-Content -LiteralPath "$PSScriptRoot\presence-nginx.conf" -Raw -Encoding UTF8
-    $allowRules = $addresses -join ";`r`n        allow "
-    $rendered = $template.Replace('__IP__',$ip).Replace('__PORT__',"$port").Replace('__NETWORK__',$allowRules)
+    $rendered = $template.Replace('__IP__',$ip).Replace('__PORT__',"$port")
     $candidate = "check-$PID.conf"
     try {
         [IO.File]::WriteAllText((Join-Path $base $candidate),$rendered,[Text.UTF8Encoding]::new($false))
         & $Nginx -t -c $candidate
         if ($LASTEXITCODE) { throw 'Invalid proxy configuration.' }
         if ($Action -eq 'Test') { return }
+        $backend = Invoke-RestMethod -UseBasicParsing -Uri 'http://127.0.0.1:8765/api/health' -TimeoutSec 5
+        if (!$backend.lanAuthRequired) { throw 'Start the authenticated dashboard before enabling LAN.' }
         if ($master -and $master.Path -ne $Nginx) { throw 'Stop the previous proxy before changing nginxPath.' }
         Copy-Item -LiteralPath $candidate -Destination presence.conf
     } finally {

@@ -3,6 +3,7 @@
 /raw_archive_config.json
 /.resume-smartthings
 /accounts/
+/lan_devices.sqlite3*
 /idle_event_reviews.sqlite3*
 /history_refresh_cache.sqlite3*
 /report_extra.json
