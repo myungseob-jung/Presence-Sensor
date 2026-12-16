@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 import holidays
 
 APP_TITLE = "SmartThings 재실 센서 모니터"
-APP_VERSION = "0.1.39"
+APP_VERSION = "0.1.40"
 DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
 LIVE_HISTORY_RETENTION = timedelta(days=7)
@@ -1509,8 +1509,7 @@ class State:
                             f"Raw CSV 파일을 확인할 수 없습니다: {path.name}"
                         ) from e
 
-            if not day_events and missing_days is not None:
-                missing_days.add(current_date)
+            has_selected_events = False
             for event in day_events.values():
                 device_id = did(event)
                 if device_id not in archived:
@@ -1518,6 +1517,9 @@ class State:
                 event_time = evt_time(event)
                 if event_time is not None and start <= event_time < end:
                     archived[device_id].append(event)
+                    has_selected_events = True
+            if not has_selected_events and missing_days is not None:
+                missing_days.add(current_date)
             current_date += timedelta(days=1)
         return archived
 
@@ -2204,8 +2206,6 @@ class State:
                 with self.raw_archive_lock:
                     data = self._load_raw_history({did(d) for d in devices}, start, end,
                                                   missing_days=missing_days)
-                if not any(data.values()):
-                    raise DashboardError("Device History 조회 실패 · 보관된 Raw CSV가 없습니다.") from e
                 query_mode = "archive"
                 query_detail = "CLI 조회 실패 · 보관 Raw CSV 조회"
                 warning = "CLI 조회 실패로 Raw CSV만 표시합니다. 일부 기록이 누락될 수 있습니다."
@@ -2227,11 +2227,37 @@ class State:
                 warning = "Raw CSV 보관·복원에 실패해 보관 이력을 포함하지 못했습니다."
         if raw_archive_restored_count or (live_start > start and not warning):
             query_detail += f" · Raw CSV 복원 {raw_archive_restored_count}건"
+        # A successful CLI query covers its window even on quiet days. Older
+        # dates need evidence from the selected devices, not just a CSV file.
+        requested_start, requested_end = start_s, end_s
         archive_end = end if query_mode == "archive" else live_start
-        gaps = [day.isoformat() for day in sorted(missing_days)
-                if datetime.combine(day, datetime.min.time(), KST) < archive_end]
+        archive_failed = bool(warning and query_mode != "archive")
+        requested_dates = []
+        covered_dates = []
+        gaps = []
+        day = start.date()
+        while day <= (end - timedelta(microseconds=1)).date():
+            requested_dates.append(day)
+            next_day = datetime.combine(day + timedelta(days=1), datetime.min.time(), KST)
+            has_live_window = max(start, archive_end) < min(next_day, end)
+            if has_live_window or (not archive_failed and day not in missing_days):
+                covered_dates.append(day)
+            else:
+                gaps.append(day.isoformat())
+            day += timedelta(days=1)
         if gaps:
-            warning = (warning + " · " if warning else "") + "Raw CSV 기록 없음: " + ", ".join(gaps)
+            warning = (warning + " · " if warning else "") + "0건 · 탐지기록 없음 (" + ", ".join(gaps) + ")"
+        if covered_dates:
+            first, last = covered_dates[0], covered_dates[-1]
+            effective_start = max(start, datetime.combine(first, datetime.min.time(), KST))
+            if effective_start < archive_end < end and first == archive_end.date():
+                if not any(evt_time(e) < archive_end for rows in data.values() for e in rows):
+                    effective_start = archive_end
+            effective_end = min(end, datetime.combine(last + timedelta(days=1), datetime.min.time(), KST))
+            if effective_start != start or effective_end != end:
+                start_s = effective_start.strftime("%Y-%m-%dT%H:%M")
+                end_s = effective_end.strftime("%Y-%m-%dT%H:%M")
+                query_detail += f" · 실제 집계 {start_s} ~ {end_s}"
 
         camera_ids = {
             did(d) for d in devices
@@ -2341,7 +2367,7 @@ class State:
                 "room": room,
                 "eventFetched": len(evs),
                 "cliEventCount": cli_counts.get(device_id, 0),
-                "truncated": len(evs) >= limit,
+                "truncated": cli_counts.get(device_id, 0) >= limit,
                 "counts": dict(c),
             })
 
@@ -2356,17 +2382,14 @@ class State:
             })
 
         dayrows = []
-        cur = start.date()
-        last = (end - timedelta(microseconds=1)).date()
-        while cur <= last:
-            ds = cur.isoformat()
+        for day in requested_dates:
+            ds = day.isoformat()
             rr = {}
             for room in room_names:
                 for k in COUNT_KEYS:
                     daily[ds][room][k] += 0
                 rr[room] = dict(daily[ds][room])
-            dayrows.append({"date": ds, "rooms": rr})
-            cur += timedelta(days=1)  # v1.1 오류 수정
+            dayrows.append({"date": ds, "rooms": rr, "missing": ds in gaps})
 
         device_lookup = {
             did(d): {
@@ -2378,22 +2401,20 @@ class State:
         }
 
         device_dayrows = []
-        cur = start.date()
-        last = (end - timedelta(microseconds=1)).date()
-        while cur <= last:
-            ds = cur.isoformat()
+        for day in dayrows:
+            ds = day["date"]
             for device_id, info in device_lookup.items():
                 c = daily_device[ds][device_id]
                 for kk in COUNT_KEYS:
                     c[kk] += 0
                 device_dayrows.append({
                     "date": ds,
+                    "missing": day["missing"],
                     "deviceId": device_id,
                     "label": info["label"],
                     "room": info["room"],
                     "counts": dict(c),
                 })
-            cur += timedelta(days=1)
 
         out.sort(key=lambda x: (x["room"], x["label"].lower()))
         device_dayrows.sort(key=lambda x: (x["date"], x["room"], x["label"].lower()))
@@ -2403,6 +2424,8 @@ class State:
             "selectedLocationId": location_id,
             "selectedLocation": location_name,
             "selectedRoomId": room_id,
+            "requestedStartDate": requested_start,
+            "requestedEndDate": requested_end,
             "roomNames": room_names,
             "startDate": start_s,
             "endDate": end_s,
@@ -2416,6 +2439,7 @@ class State:
             "queryDetail": query_detail,
             "rawArchiveRestoredCount": raw_archive_restored_count,
             "rawArchiveMissingDates": gaps,
+            "coveredDateCount": len(covered_dates),
             "errors": errors,
             "generatedAt": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
             "warning": warning,
@@ -2451,6 +2475,13 @@ class State:
             snapshot = self.room_report_cache.pop(key, None)
             if snapshot is not None:
                 self.room_report_cache[key] = snapshot
+            else:
+                # Analysis and export use the effective range from the report.
+                for other, candidate in reversed(self.room_report_cache.items()):
+                    if (other[:2] == key[:2] and other[-1] == key[-1]
+                            and candidate.report["startDate"] == start_s
+                            and candidate.report["endDate"] == end_s):
+                        return candidate
             return snapshot
 
     def _put_room_report_cache(
@@ -4435,6 +4466,8 @@ class State:
         snapshot = self._get_room_report_cache(location_id, room_id, start_s, end_s, limit)
         if snapshot is None:
             snapshot = self.build_report(location_id, room_id, start_s, end_s, limit)
+        start_s, end_s = snapshot.report["startDate"], snapshot.report["endDate"]
+        start_dt, end_dt = parse_local(start_s), parse_local(end_s)
         current = {
             **snapshot.report,
             "devices": [dict(row) for row in snapshot.report["devices"]],
@@ -5858,7 +5891,7 @@ class State:
         w.writerow(["날짜별 Room 집계"])
         w.writerow([
             "Date", "Location", "Room", "조도", "온도", "습도",
-            "Present", "Not Present", "재실 전체", "Total",
+            "Present", "Not Present", "재실 전체", "Total", "기록 상태",
         ])
         for row in report["daily"]:
             for room in report["roomNames"]:
@@ -5868,6 +5901,7 @@ class State:
                     c["illuminance"], c["temperature"],
                     c["humidity"], c["presence_present"],
                     c["presence_not_present"], c["presence_total"], c["total"],
+                    "탐지기록 없음" if row["missing"] else "",
                 ])
 
         w.writerow([])
@@ -5875,7 +5909,7 @@ class State:
         w.writerow([
             "Date", "Location", "Room", "Device",
             "조도 Report", "온도 Report", "습도 Report",
-            "Present", "Not Present", "재실 전체", "Total",
+            "Present", "Not Present", "재실 전체", "Total", "기록 상태",
         ])
         for row in report.get("dailyDevices", []):
             c = row["counts"]
@@ -5885,6 +5919,7 @@ class State:
                 c["illuminance"], c["temperature"], c["humidity"],
                 c["presence_present"], c["presence_not_present"],
                 c["presence_total"], c["total"],
+                "탐지기록 없음" if row["missing"] else "",
             ])
 
         return ("\ufeff" + buf.getvalue()).encode("utf-8")
@@ -6212,6 +6247,12 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
   <div class="hero"><div><h1 id="pageTitle">Room을 선택하세요</h1><div id="pageSub" class="sub">SmartThings 앱처럼 장소 → Room을 선택합니다.</div></div></div>
   <div id="message"></div><div id="progressBox" class="progress" style="display:none"><span id="progressBar"></span></div>
   <div id="summary" class="summary" style="display:none"></div>
+  <details id="dailyCoverage" class="tablebox" style="max-height:320px;overflow:auto" hidden>
+    <summary class="table-title" style="cursor:pointer" id="coverageTitle"></summary>
+    <table><thead><tr><th>날짜</th><th>Report Count</th><th>기록 상태</th></tr></thead>
+      <tbody id="coverageRows"></tbody>
+    </table>
+  </details>
   <div id="deviceGrid" class="grid"><div class="empty">연결 후 왼쪽에서 Room을 선택하고 리포트 조회를 누르세요.</div></div>
   <div class="tablebox">
     <div class="table-title" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
@@ -6690,7 +6731,7 @@ function saveDashboardView(){
   try{
     const start=$("start")?.value||"";
     const limit=$("limit")?.value||"";
-    const matchingReport=idleReportIsSelected()&&lastReportResult.startDate===start&&
+    const matchingReport=idleReportIsSelected()&&lastReportResult.requestedStartDate===start&&
       lastReportResult.limitPerDevice===Number(limit||DEFAULT_DEVICE_LIMIT);
     const state={
       locationId:$("location")?.value||"",
@@ -6961,6 +7002,7 @@ async function logoutSmartThings(){
     $("pageSub").textContent="Samsung Account 로그인 창에서 사용할 계정으로 로그인하세요.";
 
     $("summary").style.display="none";
+    $("dailyCoverage").hidden=true;
     $("deviceGrid").innerHTML='<div class="empty">Samsung Account 로그인 완료 후 장소/Room을 자동으로 다시 불러옵니다.</div>';
     $("dailyRows").innerHTML='<tr><td colspan="9" style="text-align:center">데이터 없음</td></tr>';
 
@@ -7019,8 +7061,8 @@ function updateDeviceLimitUsage(report=lastReportResult){
   if(!output)return;
   const limit=Number($("limit").value||DEFAULT_DEVICE_LIMIT);
   const isCurrent=report&&report.selectedLocationId===$("location").value&&
-    report.selectedRoomId===selectedRoomId&&report.startDate===$("start").value&&
-    report.endDate===$("end").value&&Number(report.limitPerDevice)===limit;
+    report.selectedRoomId===selectedRoomId&&report.requestedStartDate===$("start").value&&
+    report.requestedEndDate===$("end").value&&Number(report.limitPerDevice)===limit;
   if(!isCurrent){
     output.textContent="사용량 -";
     output.title="리포트를 조회하면 사용량이 표시됩니다.";
@@ -9394,7 +9436,16 @@ let rows="";
   </tr>`;
 });
 $("dailyRows").innerHTML=rows||'<tr><td colspan="10" style="text-align:center">데이터 없음</td></tr>';
-$("deviceTableRange").textContent=`${r.startDate} ~ ${r.endDate}`;
+$("deviceTableRange").textContent=r.coveredDateCount
+  ? `실제 집계 ${r.startDate.replace("T"," ")} ~ ${r.endDate.replace("T"," ")}`
+  : "0건 · 탐지기록 없음";
+$("dailyCoverage").hidden=false;
+$("dailyCoverage").open=r.rawArchiveMissingDates.length>0;
+$("coverageTitle").textContent=`날짜별 집계 · ${r.daily.length}개 날짜 중 기록 확인 ${r.coveredDateCount}일 · 탐지기록 없음 ${r.rawArchiveMissingDates.length}일`;
+$("coverageRows").innerHTML=r.daily.map(day=>{
+  const total=Object.values(day.rooms).reduce((sum,counts)=>sum+counts.total,0);
+  return `<tr><td>${esc(day.date)}</td><td>${total.toLocaleString()}건</td><td>${day.missing?"탐지기록 없음":"조회 완료"}</td></tr>`;
+}).join("");
 setupRawFilters(r);
 void loadPresenceTimeline(r);
 resetIdleAnalysisForReport(r);
@@ -9574,11 +9625,11 @@ async function restoreAfterBrowserRefresh(){
       if(sequence!==reportUiSeq||selectedRoomId!==saved.roomId||loc.value!==saved.locationId)return;
       const report=cached?.result;
       if(cached?.status==="done"&&cached.snapshotAvailable&&report?.selectedRoomId===selectedRoomId&&
-          report?.selectedLocationId===loc.value&&report.startDate===$("start").value&&
-          report.limitPerDevice===Number($("limit").value||DEFAULT_DEVICE_LIMIT)&&report.endDate<=$("end").value){
+          report?.selectedLocationId===loc.value&&report.requestedStartDate===$("start").value&&
+          report.limitPerDevice===Number($("limit").value||DEFAULT_DEVICE_LIMIT)&&report.requestedEndDate<=$("end").value){
         render({...report,jobId:saved.reportJobId,cameraPreparation:cached.cameraPreparation});
         saveDashboardView();
-        if(report.endDate===$("end").value){
+        if(report.requestedEndDate===$("end").value){
           const summary="조회 완료 · 이전에 완료된 리포트를 복원했습니다.";
           msg(report.warning?`${summary} · ${report.warning}`:summary,report.warning?"warn":"info");
           return;

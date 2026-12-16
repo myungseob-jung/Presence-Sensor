@@ -92,6 +92,51 @@ def check_long_ranges():
         assert report(31).report["rawArchiveMissingDates"] == ["2026-11-15"]
 
 
+def check_partial_coverage():
+    state = app.State()
+    state.inventory = state.demo_inventory()
+    device = state.inventory["devices"][0]
+    state.inventory["devices"] = [device]
+    key = app.did(device)
+    end = datetime(2026, 12, 16, tzinfo=app.KST)
+    state._live_history_cutoff = lambda: end - timedelta(days=7)
+    state.attach_health_to_report = lambda *args, **kwargs: None
+    rows = [dict(deviceId=key, time=(end - timedelta(days=i)).isoformat(),
+                 capability="presenceSensor", attribute="presence", value="present")
+            for i in range(1, 16)]
+    unrelated = dict(rows[0], deviceId="other", time="2026-11-28T12:00:00+09:00")
+    state._save_raw_history({key: rows, "other": [unrelated]}, end - timedelta(days=20), end)
+    args = (device["locationId"], "__ALL__", "2026-11-26T00:00", "2026-12-16T00:00", 100)
+    with patch.object(state, "get_history_with_incremental_cache",
+                      return_value=({key: rows[:7]}, "full", "CLI")):
+        snapshot = state.build_report(*args)
+    report = snapshot.report
+    assert report["requestedStartDate"] == args[2]
+    assert report["startDate"] == "2026-12-01T00:00" and report["endDate"] == args[3]
+    assert report["rawArchiveRestoredCount"] == 8 and report["rawEventCount"] == 15
+    assert len(report["rawArchiveMissingDates"]) == 5
+    assert len(report["daily"]) == len(report["dailyDevices"]) == 20
+    assert report["coveredDateCount"] == 15
+    for row in report["dailyDevices"][:5]:
+        assert row["missing"] and row["counts"]["total"] == 0
+    assert not any(row["missing"] for row in report["daily"][5:])
+    state._put_room_report_cache(*args, snapshot)
+    assert state._get_room_report_cache(*args[:2], report["startDate"], *args[3:]) is snapshot
+    state.active_report = snapshot
+    csv = state.export_csv().decode("utf-8-sig")
+    assert "2026-12-01" in csv
+    assert all(line.endswith(",0,탐지기록 없음") for line in csv.splitlines()
+               if line.startswith("2026-11-28,"))
+    assert csv.count("탐지기록 없음") == 5 * (len(report["roomNames"]) + 1)
+    empty = state.build_report(*args[:2], "2026-11-26T00:00", "2026-11-29T00:00", 100)
+    assert empty.report["coveredDateCount"] == 0
+    assert len(empty.report["daily"]) == 3 and empty.report["rawEventCount"] == 0
+    with patch.object(state, "get_history_with_incremental_cache",
+                      return_value=({key: []}, "full", "CLI")):
+        quiet = state.build_report(*args[:2], "2026-12-15T01:00", "2026-12-15T02:00", 100)
+        assert quiet.report["rawEventCount"] == 0 and not quiet.report["daily"][0]["missing"]
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as folder, patch.object(app, "RAW_CSV_DIR", None), \
             patch.object(app, "RAW_CSV_FALLBACK_DIR", Path(folder)), patch.object(app, "log_error"):
@@ -99,4 +144,7 @@ if __name__ == "__main__":
     with TemporaryDirectory() as folder, patch.object(app, "RAW_CSV_DIR", None), \
             patch.object(app, "RAW_CSV_FALLBACK_DIR", Path(folder)):
         check_long_ranges()
+    with TemporaryDirectory() as folder, patch.object(app, "RAW_CSV_DIR", None), \
+            patch.object(app, "RAW_CSV_FALLBACK_DIR", Path(folder)):
+        check_partial_coverage()
         print("Raw CSV tests passed")
