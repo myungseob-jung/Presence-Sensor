@@ -20,7 +20,8 @@ $appFiles = @(
     'scripts\diagnostics\VERIFY_VERSION.bat', 'scripts\startup\dashboard_guardian.bat',
     'scripts\startup\install_autostart.bat', 'scripts\startup\uninstall_autostart.bat',
     'scripts\startup\configure_autostart.ps1',
-    'generate_report_ppt.ps1', 'README.md', 'AUTOSTART_README.txt', 'requirements.txt'
+    'generate_report_ppt.ps1', 'README.md', 'AUTOSTART_README.txt',
+    'RAW_CSV_SETUP.txt', 'raw_archive_config.example.json', 'requirements.txt'
 )
 $inputFiles = $appFiles + @(
     'installer\build-installer.ps1', 'installer\PresenceSensor.iss', 'installer\dependencies.json'
@@ -99,12 +100,28 @@ function Invoke-InstallerBuild([string]$InputHash) {
         $compiler = Find-Compiler
         $spec = Join-Path $PSScriptRoot 'PresenceSensor.iss'
         $deps = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'dependencies.json') -Raw | ConvertFrom-Json
-        $pin = (Get-Content -LiteralPath (Join-Path $project 'requirements.txt') -Raw).Trim()
-        if ($pin -notmatch '^tzdata==([\d.]+)$' -or $deps.tzdata.file -notlike "tzdata-$($Matches[1])-*") {
+        $requirements = (Get-Content -LiteralPath (Join-Path $project 'requirements.txt') -Raw).Trim()
+        $tzdataMatch = [regex]::Match($requirements, '(?m)^tzdata==([\d.]+)\s*$')
+        $holidaysMatch = [regex]::Match($requirements, '(?m)^holidays==([\d.]+)\s*$')
+        $dateutilMatch = [regex]::Match($requirements, '(?m)^python-dateutil==([\w.-]+)\s*$')
+        $sixMatch = [regex]::Match($requirements, '(?m)^six==([\d.]+)\s*$')
+        if (-not $tzdataMatch.Success -or $deps.tzdata.file -notlike "tzdata-$($tzdataMatch.Groups[1].Value)-*") {
             throw 'Update the tzdata entry in installer\dependencies.json to match requirements.txt.'
+        }
+        if (-not $holidaysMatch.Success -or $deps.holidays.file -notlike "holidays-$($holidaysMatch.Groups[1].Value)-*") {
+            throw 'Update the holidays entry in installer\dependencies.json to match requirements.txt.'
+        }
+        if (-not $dateutilMatch.Success -or $deps.pythonDateutil.file -notlike "python_dateutil-$($dateutilMatch.Groups[1].Value)-*") {
+            throw 'Update the pythonDateutil entry in installer\dependencies.json to match requirements.txt.'
+        }
+        if (-not $sixMatch.Success -or $deps.six.file -notlike "six-$($sixMatch.Groups[1].Value)-*") {
+            throw 'Update the six entry in installer\dependencies.json to match requirements.txt.'
         }
         $pythonZip = Get-CachedDownload $deps.python
         $tzdataWheel = Get-CachedDownload $deps.tzdata
+        $holidaysWheel = Get-CachedDownload $deps.holidays
+        $dateutilWheel = Get-CachedDownload $deps.pythonDateutil
+        $sixWheel = Get-CachedDownload $deps.six
         $knownArchive = Join-Path (Split-Path -Parent $project) "smartthings_program\$($deps.smartthings.file)"
         $cliZip = Get-CachedDownload $deps.smartthings $knownArchive
         $license = Get-CachedDownload $deps.smartthingsLicense
@@ -128,6 +145,9 @@ function Invoke-InstallerBuild([string]$InputHash) {
         }
         [IO.Compression.ZipFile]::ExtractToDirectory($pythonZip, $runtime)
         [IO.Compression.ZipFile]::ExtractToDirectory($tzdataWheel, $sitePackages)
+        [IO.Compression.ZipFile]::ExtractToDirectory($holidaysWheel, $sitePackages)
+        [IO.Compression.ZipFile]::ExtractToDirectory($dateutilWheel, $sitePackages)
+        [IO.Compression.ZipFile]::ExtractToDirectory($sixWheel, $sitePackages)
         [IO.Compression.ZipFile]::ExtractToDirectory($cliZip, $payload)
         New-Item -Path (Join-Path $payload 'licenses') -ItemType Directory | Out-Null
         Copy-Item -LiteralPath $license -Destination (Join-Path $payload 'licenses\SmartThings-CLI-LICENSE.txt')
@@ -139,7 +159,7 @@ function Invoke-InstallerBuild([string]$InputHash) {
         $version = Select-String -LiteralPath $app -Pattern '^APP_VERSION\s*=\s*"([A-Za-z0-9._-]+)"\s*$'
         if (-not $version) { throw 'Could not read the dashboard version.' }
         $appVersion = $version.Matches[0].Groups[1].Value
-        & (Join-Path $runtime 'python.exe') -B -c "import sys; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Seoul'); compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')" $app
+        & (Join-Path $runtime 'python.exe') -B -c "import sys; import holidays; from zoneinfo import ZoneInfo; ZoneInfo('Asia/Seoul'); holidays.country_holidays('KR', years=[2026], observed=True); compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')" $app
         if ($LASTEXITCODE -ne 0) { throw 'Bundled Python smoke test failed.' }
         $cliVersion = & (Join-Path $payload 'smartthings.exe') --version
         if ($LASTEXITCODE -ne 0) { throw 'Bundled SmartThings CLI smoke test failed.' }

@@ -1,0 +1,14 @@
+Raw CSV 네트워크 저장 설정
+
+1. 설치 폴더의 raw_archive_config.json 파일을 메모장으로 엽니다.
+2. networkPath에 이 PC에서 접근 가능한 UNC 공유 경로를 입력합니다.
+   예: \\192.168.2.248\공유이름\SmartThings\Presence Sensor\Raw CSV
+   JSON 문자열에서는 각 백슬래시를 두 번 입력합니다.
+3. 저장한 뒤 run_dashboard.bat을 다시 실행합니다.
+4. 대시보드 상태 표시줄에서 "Raw CSV 네트워크 저장"을 확인합니다.
+
+Y: 같은 매핑 드라이브보다 \\서버\공유이름 형식의 UNC 경로를 권장합니다.
+네트워크가 끊기면 설치 폴더의 Raw CSV로 임시 저장하며, 두 위치의 이력은
+리포트 조회 때 함께 읽습니다. 로컬 fallback 파일은 자동 삭제되지 않습니다.
+
+networkPath를 빈 문자열로 두면 로컬 Raw CSV만 사용합니다.

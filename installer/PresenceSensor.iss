@@ -1,9 +1,12 @@
+﻿#define DashboardName "SmartThings 재실 센서 모니터"
+
 [Setup]
 AppId={{B3830849-86AD-4F70-A48E-6F5F5A8156B7}
-AppName=Presence Sensor Dashboard
+AppName={#DashboardName}
 AppVersion={#DashboardVersion}
 AppPublisher=Presence Sensor
-DefaultDirName={localappdata}\Programs\Presence Sensor
+DefaultDirName=D:\SmartThings\Presence Sensor
+DisableDirPage=no
 DefaultGroupName=Presence Sensor
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -15,6 +18,7 @@ OutputBaseFilename=Presence-Sensor-Setup
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
+InfoAfterFile={#Payload}\RAW_CSV_SETUP.txt
 
 [Languages]
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
@@ -25,10 +29,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#Payload}\raw_archive_config.example.json"; DestDir: "{app}"; DestName: "raw_archive_config.json"; Flags: onlyifdoesntexist
+Source: "{#Payload}\raw_archive_config.example.json"; DestDir: "{app}"; DestName: "raw_archive_config.json"; Flags: onlyifdoesntexist
 
 [Icons]
-Name: "{group}\Presence Sensor Dashboard"; Filename: "{app}\run_dashboard.bat"; WorkingDir: "{app}"
-Name: "{autodesktop}\Presence Sensor Dashboard"; Filename: "{app}\run_dashboard.bat"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\{#DashboardName}"; Filename: "{app}\run_dashboard.bat"; WorkingDir: "{app}"
+Name: "{autodesktop}\{#DashboardName}"; Filename: "{app}\run_dashboard.bat"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\run_dashboard.bat"; Description: "{cm:LaunchProgram,Presence Sensor Dashboard}"; WorkingDir: "{app}"; Flags: shellexec nowait postinstall skipifsilent
+Filename: "{app}\run_dashboard.bat"; Description: "{cm:LaunchProgram,{#DashboardName}}"; WorkingDir: "{app}"; Flags: shellexec nowait postinstall skipifsilent

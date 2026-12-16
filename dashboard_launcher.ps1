@@ -38,7 +38,7 @@ function Find-DashboardPython {
         }
         $options = $candidate.Options
         try {
-            & $exe.Source @options -B -c "import sys; assert sys.version_info >= (3, 9); from zoneinfo import ZoneInfo; ZoneInfo('Asia/Seoul')" 2>$null
+            & $exe.Source @options -B -c "import sys, sqlite3, holidays; assert sys.version_info >= (3, 9); from zoneinfo import ZoneInfo; ZoneInfo('Asia/Seoul')" 2>$null
             if ($LASTEXITCODE -eq 0) {
                 return @{ Path = $exe.Source; Options = $options }
             }
@@ -46,7 +46,7 @@ function Find-DashboardPython {
             continue
         }
     }
-    throw 'Python 3.9+ with Asia/Seoul time zone data was not found. Check the bundled runtime, project virtual environment, or system Python.'
+    throw 'Python 3.9+ with sqlite3, holidays, and Asia/Seoul time zone data was not found. Check the bundled runtime or install requirements.txt in the project virtual environment.'
 }
 
 function Stop-PreviousDashboard($health) {
@@ -102,7 +102,17 @@ try {
     $expected = $version.Matches[0].Groups[1].Value
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $expectedHash = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($app))).Replace('-', '')
+        $scriptBytes = [IO.File]::ReadAllBytes($app)
+        $configPath = Join-Path $PSScriptRoot 'raw_archive_config.json'
+        $configBytes = if (Test-Path -LiteralPath $configPath -PathType Leaf) {
+            [IO.File]::ReadAllBytes($configPath)
+        } else {
+            [byte[]]@()
+        }
+        $sourceBytes = [byte[]]::new($scriptBytes.Length + 1 + $configBytes.Length)
+        [Array]::Copy($scriptBytes, 0, $sourceBytes, 0, $scriptBytes.Length)
+        [Array]::Copy($configBytes, 0, $sourceBytes, $scriptBytes.Length + 1, $configBytes.Length)
+        $expectedHash = [BitConverter]::ToString($sha.ComputeHash($sourceBytes)).Replace('-', '')
     } finally {
         $sha.Dispose()
     }

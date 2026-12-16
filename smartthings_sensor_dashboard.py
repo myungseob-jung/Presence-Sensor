@@ -10,10 +10,13 @@ import io
 import json
 import os
 import re
+import select
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -23,33 +26,84 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse, quote
 from zoneinfo import ZoneInfo
 
-APP_TITLE = "SmartThings 센싱 리포트 대시보드"
-APP_VERSION = "0.1.1"
-DEFAULT_LIMIT = 1000
+import holidays
+
+APP_TITLE = "SmartThings 재실 센서 모니터"
+APP_VERSION = "0.1.37"
+DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
+LIVE_HISTORY_RETENTION = timedelta(days=7)
+TIMELINE_LIVE_MAX_DEVICES = 8
+TIMELINE_LIVE_MAX_GAP = timedelta(minutes=15)
+TIMELINE_STATUS_INTERVAL_SECONDS = 1
+TIMELINE_CSV_FOLDER = "재실 타임라인"
+TIMELINE_CSV_FIELDS = (
+    "event_time", "collected_at", "device_id", "device", "component", "capability",
+    "attribute", "value", "source", "initial", "raw_json",
+)
 MAX_DEVICE_HISTORY = 5000
 SAFE_CLI_PAGE_LIMIT = 1500
 BASE_DIR = Path(__file__).resolve().parent
-APP_SOURCE_HASH = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 ERROR_LOG = BASE_DIR / "dashboard_error.log"
 REPORT_DIR = BASE_DIR / "reports"
 REPORT_EXTRA_FILE = BASE_DIR / "report_extra.json"
 CAMERA_MAP_FILE = BASE_DIR / "camera_room_map.json"
 IDLE_REVIEW_DB = BASE_DIR / "idle_event_reviews.sqlite3"
+HISTORY_REFRESH_DB = BASE_DIR / "history_refresh_cache.sqlite3"
+HISTORY_REFRESH_OVERLAP = timedelta(minutes=2)
+RAW_ARCHIVE_CONFIG_FILE = BASE_DIR / "raw_archive_config.json"
+RAW_CSV_FALLBACK_DIR = BASE_DIR / "Raw CSV"
+RAW_CSV_DIR: Path | None = None
+RAW_ARCHIVE_CACHE_BYTES = 32 * 1024 * 1024
+APP_SOURCE_HASH = ""
+RAW_CSV_FIELDS = (
+    "time",
+    "deviceId",
+    "deviceName",
+    "component",
+    "capability",
+    "attribute",
+    "value",
+    "unit",
+    "epoch",
+    "hash",
+    "event_identity",
+    "raw_json",
+)
+LEGACY_RAW_CSV_FIELDS = (
+    "event_date",
+    "event_time",
+    "device_id",
+    "device_name",
+    "component",
+    "capability",
+    "attribute",
+    "value",
+    "event_identity",
+    "raw_json",
+)
 IDLE_REVIEW_SCHEMA = """
 CREATE TABLE IF NOT EXISTS idle_event_reviews (
     event_id TEXT PRIMARY KEY,
     decision TEXT NOT NULL CHECK (decision IN ('confirmed', 'excluded'))
 )
 """
+IDLE_REVIEW_NOTES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS idle_event_review_notes (
+    event_id TEXT PRIMARY KEY,
+    firmware_version TEXT NOT NULL,
+    remark TEXT NOT NULL
+)
+"""
+IDLE_REVIEW_NOTE_LIMITS = {"firmwareVersion": 100, "remark": 500}
 DEFAULT_CAMERA_TOLERANCE_SECONDS = 120
 MAX_CAMERA_TOLERANCE_SECONDS = 600
 CAMERA_ENTRY_TOLERANCE_FIELDS = ("entryBeforeSeconds", "entryAfterSeconds")
@@ -64,6 +118,7 @@ CAMERA_PRESENT_RULES = {
     "unconfirmed_exit": ("확인 필요", "허용 시간 이후, 카메라 퇴실 기록 없음"),
     "outside_camera_window": ("오탐", "카메라 재실 구간 및 입·퇴실 허용 시간 밖"),
 }
+IDLE_CONFIRMED_REASON = "사용자 확정: 설정된 무인시간 중 재실 감지"
 REPORT_EXTRA_MAX_IMAGES = 8
 REPORT_EXTRA_MAX_DATAURL_CHARS = 12_000_000
 ROOM_REPORT_CACHE_SIZE = 16
@@ -71,6 +126,18 @@ ROOM_REPORT_CACHE_SIZE = 16
 
 class DashboardError(RuntimeError):
     pass
+
+
+class ArchiveCaptureDeferred(Exception):
+    pass
+
+
+def idle_judgment_reason(reason: str | None, review_decision: str) -> str:
+    if reason and reason.strip():
+        return reason
+    if review_decision == "confirmed":
+        return IDLE_CONFIRMED_REASON
+    return ""
 
 
 def log_error(prefix: str, exc: BaseException) -> None:
@@ -81,6 +148,46 @@ def log_error(prefix: str, exc: BaseException) -> None:
             f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
     except Exception:
         pass
+
+
+def _load_raw_archive_directory() -> Path | None:
+    try:
+        config = json.loads(RAW_ARCHIVE_CONFIG_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, json.JSONDecodeError) as e:
+        log_error("read Raw CSV configuration", e)
+        raise RuntimeError(
+            f"Raw CSV 설정 파일을 읽을 수 없습니다: {RAW_ARCHIVE_CONFIG_FILE}"
+        ) from e
+
+    if not isinstance(config, dict):
+        raise RuntimeError("Raw CSV 설정 파일은 JSON 객체여야 합니다.")
+
+    network_path = config.get("networkPath", "")
+    if not isinstance(network_path, str):
+        raise RuntimeError("Raw CSV 설정의 networkPath는 문자열이어야 합니다.")
+    network_path = network_path.strip()
+    if not network_path:
+        return None
+
+    directory = Path(network_path)
+    if not directory.is_absolute():
+        raise RuntimeError("Raw CSV networkPath에는 절대 경로를 입력하세요.")
+    return directory
+
+
+RAW_CSV_DIR = _load_raw_archive_directory()
+try:
+    _raw_config_bytes = RAW_ARCHIVE_CONFIG_FILE.read_bytes()
+except FileNotFoundError:
+    _raw_config_bytes = b""
+except OSError as e:
+    log_error("hash Raw CSV configuration", e)
+    raise RuntimeError("Raw CSV 설정 파일을 확인할 수 없습니다.") from e
+APP_SOURCE_HASH = hashlib.sha256(
+    Path(__file__).read_bytes() + b"\0" + _raw_config_bytes
+).hexdigest()
 
 
 def items(obj: Any) -> list[dict[str, Any]]:
@@ -279,6 +386,32 @@ class ReportSnapshot:
     history: dict[str, list[dict[str, Any]]]
 
 
+@dataclass
+class TimelineRecording:
+    path: Path
+    started_at: datetime
+    job_id: str
+    device_ids: tuple[str, ...]
+    seen: set[tuple[str, str, datetime, str]] = field(default_factory=set)
+    sampled_devices: set[str] = field(default_factory=set)
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class RawArchiveDay:
+    signature: tuple[int, int, int, int]
+    events: dict[str, dict[str, Any]]
+    legacy: bool
+
+
+@dataclass(frozen=True)
+class IdleEventReview:
+    decision: str
+    firmware_version: str
+    remark: str
+
+
 @dataclass(frozen=True)
 class IdleAnalysisOptions:
     mode: str
@@ -287,6 +420,8 @@ class IdleAnalysisOptions:
     daily_start: str = "19:00"
     daily_end: str = "07:00"
     day: str = ""
+    apply_weekends: bool = False
+    apply_holidays: bool = False
 
 
 @dataclass(frozen=True)
@@ -310,6 +445,9 @@ class State:
         self.camera_backfill_cache: dict[tuple[str, datetime], tuple[datetime, list[dict[str, Any]]]] = {}
         self.camera_backfill_lock = threading.Lock()
         self.camera_preparations: dict[tuple[str, datetime, datetime], dict[str, str]] = {}
+        self.timeline_status_lock = threading.Lock()
+        self.timeline_status_cache: dict[tuple[str, ...], tuple[float, int, list[dict[str, Any]]]] = {}
+        self.timeline_recordings: dict[str, TimelineRecording] = {}
         self.jobs: dict[str, dict[str, Any]] = {}
         self.report_generation = 0
         self.room_report_cache: dict[tuple, ReportSnapshot] = {}
@@ -318,6 +456,15 @@ class State:
         self.device_health_cache: dict[str, dict[str, Any]] = {}
         self.api_lock = threading.Lock()
         self.last_api_call_at = 0.0
+        self.raw_archive_lock = threading.RLock()
+        self.raw_archive_day_cache: dict[Path, RawArchiveDay] = {}
+        self.raw_archive_scheduler_stop = threading.Event()
+        self.raw_archive_scheduler_started = False
+        self.raw_archive_daily_inflight: set[tuple[str, str]] = set()
+        self.raw_archive_last_capture: dict[tuple[str, str], date] = {}
+        self.raw_archive_last_attempt: dict[tuple[str, str], datetime] = {}
+        self.raw_archive_pending_sync_dates: set[date] = set()
+        self.raw_archive_last_storage = ""
         self.lock = threading.RLock()
 
     def status(self) -> dict[str, Any]:
@@ -329,6 +476,10 @@ class State:
                 "cliPath": "DEMO",
                 "cliVersion": "DEMO",
                 "inventoryLoaded": self.inventory is not None,
+                "rawCsvNetworkConfigured": False,
+                "rawCsvConfigPath": str(RAW_ARCHIVE_CONFIG_FILE),
+                "rawCsvLastStorage": "",
+                "rawCsvPendingSyncDates": [],
             }
 
         if self.cli and not self.version:
@@ -344,6 +495,13 @@ class State:
             except Exception:
                 pass
 
+        with self.lock:
+            pending_sync_dates = sorted(
+                event_date.isoformat()
+                for event_date in self.raw_archive_pending_sync_dates
+            )
+            last_storage = self.raw_archive_last_storage
+
         return {
             "appVersion": APP_VERSION,
             "demo": False,
@@ -352,6 +510,12 @@ class State:
             "cliVersion": self.version,
             "cliSize": size,
             "inventoryLoaded": self.inventory is not None,
+            "rawCsvNetworkConfigured": RAW_CSV_DIR is not None,
+            "rawCsvPath": str(RAW_CSV_DIR or RAW_CSV_FALLBACK_DIR),
+            "rawCsvConfigPath": str(RAW_ARCHIVE_CONFIG_FILE),
+            "rawCsvFallbackPath": str(RAW_CSV_FALLBACK_DIR),
+            "rawCsvLastStorage": last_storage,
+            "rawCsvPendingSyncDates": pending_sync_dates,
         }
 
     def demo_inventory(self) -> dict[str, Any]:
@@ -425,7 +589,7 @@ class State:
                 log_error("explicit logout", e)
                 cli_message = f"CLI 로그아웃 응답: {e}"
 
-        self._clear_session()
+        self._clear_session(clear_saved_history=True)
 
         return {
             "ok": True,
@@ -433,7 +597,7 @@ class State:
             "appVersion": APP_VERSION,
         }
 
-    def _clear_session(self) -> None:
+    def _clear_session(self, *, clear_saved_history: bool = False) -> None:
         with self.lock:
             self.inventory = None
             self.active_report = None
@@ -443,10 +607,18 @@ class State:
             self.comparison_history_cache = {}
             self.camera_backfill_cache = {}
             self.camera_preparations = {}
+            self.timeline_status_cache = {}
+            self.timeline_recordings.clear()
             self.room_report_cache.clear()
             self.jobs.clear()
             self.device_caps_cache.clear()
             self.device_health_cache.clear()
+            if clear_saved_history and not self.demo and HISTORY_REFRESH_DB.exists():
+                try:
+                    with closing(sqlite3.connect(HISTORY_REFRESH_DB, timeout=0.25)) as db, db:
+                        db.execute("DELETE FROM history_cache")
+                except (OSError, sqlite3.Error) as e:
+                    log_error("clear saved SmartThings history cache", e)
 
     def load_inventory(self, force_login: bool = False) -> dict[str, Any]:
         if self.demo:
@@ -465,7 +637,7 @@ class State:
                 run_cli(self.cli, ["logout"], 60)
             except Exception as e:
                 log_error("logout before fresh login", e)
-            self._clear_session()
+            self._clear_session(clear_saved_history=True)
 
         locations_raw = items(run_json(self.cli, ["locations", "-j"], 300))
         devices_raw = items(run_json(self.cli, ["devices", "-j"], 300))
@@ -490,14 +662,15 @@ class State:
         selected = []
         for d in devices_raw:
             room_id = str(d.get("roomId") or "")
-            if room_id not in room_by_id:
-                continue
             if str(d.get("type") or "").upper() == "HUB":
                 continue
-            rr = room_by_id[room_id]
+            rr = room_by_id.get(room_id, {})
+            device_location = str(d.get("locationId") or rr.get("locationId") or "")
+            if not rr and (device_location not in location_name or not self._is_camera_device(d, [])):
+                continue
             dd = dict(d)
             dd["roomName"] = rname(rr)
-            dd["locationId"] = str(dd.get("locationId") or rr.get("locationId") or "")
+            dd["locationId"] = device_location
             dd["locationName"] = location_name.get(dd["locationId"], "")
             selected.append(dd)
 
@@ -637,94 +810,6 @@ class State:
             e.setdefault("component", "main")
         return evs
 
-    def _device_history_range_page(
-        self,
-        device: dict[str, Any],
-        after: datetime,
-        before: datetime,
-        limit: int,
-        max_retries: int = 6,
-    ) -> list[dict[str, Any]]:
-        """정확한 추가 구간만 SmartThings CLI에 요청한다.
-
-        Python 내부 범위는 after <= event < before 이다.
-        SmartThings CLI의 --after가 strict-after이므로 경계 Event 누락을 막기 위해
-        after에서 1ms를 뺀 값을 CLI에 전달하고, 최종 범위는 Python에서 다시 필터한다.
-        """
-        if self.demo:
-            raise RuntimeError("_device_history_range_page is not used in demo mode")
-
-        if before <= after:
-            return []
-
-        device_id = did(device)
-        limit = max(1, min(int(limit), 1500))
-        cli_after = after - timedelta(milliseconds=1)
-
-        for attempt in range(max_retries):
-            with self.api_lock:
-                elapsed = time.time() - self.last_api_call_at
-                min_interval = 0.15
-                if elapsed < min_interval:
-                    time.sleep(min_interval - elapsed)
-
-                try:
-                    obj = run_json(
-                        self.cli,
-                        [
-                            "devices:history",
-                            device_id,
-                            "-A", cli_after.isoformat(),
-                            "-B", before.isoformat(),
-                            "-L", str(limit),
-                            "-j",
-                        ],
-                        240,
-                    )
-                    self.last_api_call_at = time.time()
-                    evs = items(obj)
-
-                    for e in evs:
-                        e.setdefault("deviceId", device_id)
-                        e.setdefault("deviceName", label(device))
-                    return evs
-
-                except DashboardError as e:
-                    self.last_api_call_at = time.time()
-                    text = str(e)
-
-                    is_429 = (
-                        "TooManyRequest" in text
-                        or "Too Many Requests" in text
-                        or "status 429" in text
-                    )
-                    epoch_bug = (
-                        "Cannot read properties of undefined" in text
-                        and "epoch" in text
-                    ) or "reading 'epoch'" in text
-
-                    if epoch_bug:
-                        # 상위 함수에서 기존 -B-only 안전 조회로 fallback.
-                        raise DashboardError("RANGE_AFTER_EPOCH_BUG") from e
-
-                    if not is_429:
-                        raise
-
-                    m = re.search(r"retry in\s+(\d+)\s+millis", text, re.I)
-                    if m:
-                        wait_s = max(1.0, int(m.group(1)) / 1000.0 + 0.8)
-                    else:
-                        wait_s = min(45.0, 4.0 * (attempt + 1))
-
-                    if attempt >= max_retries - 1:
-                        raise DashboardError(
-                            f"{label(device)}: SmartThings API 429가 반복되어 구간 조회를 중단했습니다."
-                        ) from e
-
-                    time.sleep(wait_s)
-
-        return []
-
     def fetch_device_histories_range(
         self,
         devices: list[dict[str, Any]],
@@ -733,134 +818,16 @@ class State:
         per_device_limit: int = MAX_DEVICE_HISTORY,
         progress_cb=None,
     ) -> dict[str, list[dict[str, Any]]]:
-        """start <= time < end 의 정확한 구간만 조회한다.
-
-        - 정상: CLI -A/-B로 누락 구간만 조회
-        - CLI after/epoch 오류 발생 Device: 기존 -B-only 안전 조회로 자동 fallback
-        - Device별 결과 Count/정렬/중복 제거 방식은 기존과 동일
-        """
-        per_device_limit = max(100, min(int(per_device_limit), MAX_DEVICE_HISTORY))
-
+        """Page backwards from end and keep only events where start <= time < end."""
         if end <= start:
-            return {did(d): [] for d in devices}
+            return {did(device): [] for device in devices}
 
-        if end - start <= timedelta(minutes=15):
-            # A small before-only page avoids the CLI's empty after-range retry
-            # and large fallback request on devices that did not report.
-            return self.fetch_device_histories(
-                devices, start, end, per_device_limit, progress_cb, first_page_limit=300
-            )
-
-        if self.demo:
-            result = {}
-            for idx, d in enumerate(devices, start=1):
-                if progress_cb:
-                    progress_cb(
-                        idx - 1, len(devices),
-                        f"{label(d)} 구간 Demo 조회 ({idx}/{len(devices)})",
-                    )
-                result[did(d)] = self._trim_device_events(
-                    self.demo_history(d, start, end),
-                    per_device_limit,
-                )
-            if progress_cb:
-                progress_cb(len(devices), len(devices), "구간 History 조회 완료")
-            return result
-
-        batch_limit = self._choose_fast_batch(len(devices))
-        result: dict[str, list[dict[str, Any]]] = {did(d): [] for d in devices}
-        total_devices = len(devices)
-
-        for index, d in enumerate(devices, start=1):
-            device_id = did(d)
-            collected: list[dict[str, Any]] = []
-            cursor = end
-            fallback = False
-
-            while len(collected) < per_device_limit:
-                remaining = per_device_limit - len(collected)
-                request_limit = min(batch_limit, remaining)
-
-                if progress_cb:
-                    progress_cb(
-                        index - 1,
-                        total_devices,
-                        f"{label(d)} 추가구간 조회 ({index}/{total_devices}) · "
-                        f"{start.strftime('%m/%d %H:%M')} → {end.strftime('%m/%d %H:%M')}",
-                    )
-
-                try:
-                    page = self._device_history_range_page(
-                        d, start, cursor, request_limit
-                    )
-                except DashboardError as e:
-                    if str(e) == "RANGE_AFTER_EPOCH_BUG":
-                        fallback = True
-                        break
-                    raise
-
-                if not page:
-                    break
-
-                valid_times = []
-                in_range = []
-                for e in page:
-                    dt = evt_time(e)
-                    if dt is None:
-                        continue
-                    valid_times.append(dt)
-                    if start <= dt < end:
-                        in_range.append(e)
-
-                collected.extend(in_range)
-                collected = self._trim_device_events(
-                    collected, per_device_limit
-                )
-
-                if not valid_times:
-                    break
-
-                oldest = min(valid_times)
-
-                if oldest <= start:
-                    break
-                if len(page) < request_limit:
-                    break
-
-                next_cursor = oldest - timedelta(milliseconds=1)
-                if next_cursor >= cursor:
-                    break
-                cursor = next_cursor
-
-            if fallback:
-                if progress_cb:
-                    progress_cb(
-                        index - 1,
-                        total_devices,
-                        f"{label(d)} 구간 조회 fallback · 기존 안전 방식",
-                    )
-                safe = self.fetch_device_histories(
-                    [d],
-                    start,
-                    end,
-                    per_device_limit=per_device_limit,
-                    progress_cb=None,
-                )
-                collected = safe.get(device_id, [])
-
-            result[device_id] = self._trim_device_events(
-                collected, per_device_limit
-            )
-
-        if progress_cb:
-            total_events = sum(len(v) for v in result.values())
-            progress_cb(
-                total_devices,
-                total_devices,
-                f"추가구간 History 조회 완료 · {total_events}건",
-            )
-
-        return result
+        # With -A, CLI 2.1.2 can return just the first 100 earlier events in a busy range.
+        # Use the before-only paginator so a short after-page cannot hide recent events.
+        # Read one page first. Many sensors reach the requested start in that page.
+        return self.fetch_device_histories(
+            devices, start, end, per_device_limit, progress_cb, first_page_limit=300,
+        )
 
     def _history_range_view(
         self,
@@ -881,6 +848,10 @@ class State:
         before: datetime,
         limit: int,
         max_retries: int = 8,
+        *,
+        timeout: int = 240,
+        check_connection=None,
+        retry_progress=None,
     ) -> list[dict[str, Any]]:
         """
         Fast history page.
@@ -900,6 +871,8 @@ class State:
 
         for attempt in range(max_retries):
             with self.api_lock:
+                if check_connection:
+                    check_connection()
                 # Only pace CLI invocations lightly. Each CLI call already performs
                 # several API page requests internally.
                 elapsed = time.time() - self.last_api_call_at
@@ -917,7 +890,7 @@ class State:
                             "-L", str(limit),
                             "-j",
                         ],
-                        240,
+                        timeout,
                     )
                     self.last_api_call_at = time.time()
                     evs = items(obj)
@@ -963,7 +936,16 @@ class State:
                             f"{label(device)}: SmartThings API 429가 반복되어 조회를 중단했습니다."
                         ) from e
 
-                    time.sleep(wait_s)
+                    if check_connection or retry_progress:
+                        retry_at = time.monotonic() + wait_s
+                        while (remaining := retry_at - time.monotonic()) > 0:
+                            if check_connection:
+                                check_connection()
+                            if retry_progress:
+                                retry_progress(remaining)
+                            time.sleep(min(1.0, remaining))
+                    else:
+                        time.sleep(wait_s)
 
         return []
 
@@ -1019,6 +1001,7 @@ class State:
         progress_cb=None,
         *,
         first_page_limit: int = SAFE_CLI_PAGE_LIMIT,
+        page_options: dict[str, Any] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """
         Device당 최대 5000건을 지원하는 fast mode.
@@ -1060,6 +1043,10 @@ class State:
             cursor = end
             page_no = 0
 
+            def report_retry(seconds: float) -> None:
+                progress_cb(index - 1, total_devices,
+                            f"{label(d)} · SmartThings 요청 제한(429) · {int(seconds + .99)}초 후 재시도")
+
             while len(collected) < per_device_limit:
                 page_no += 1
                 remaining = per_device_limit - len(collected)
@@ -1079,6 +1066,8 @@ class State:
                     d,
                     cursor,
                     request_limit,
+                    retry_progress=report_retry if progress_cb else None,
+                    **(page_options or {}),
                 )
 
                 if not page:
@@ -1187,6 +1176,455 @@ class State:
             merged[device_id] = list(unique.values())
         return merged
 
+    def _raw_event_identity(self, event: dict[str, Any]) -> str:
+        identity = json.dumps(
+            self._event_identity(event),
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _raw_archive_signature(st: os.stat_result) -> tuple[int, int, int, int]:
+        return st.st_ctime_ns, st.st_ino, st.st_mtime_ns, st.st_size
+
+    def _read_raw_archive_day(self, path: Path) -> RawArchiveDay:
+        events = {}
+        try:
+            signature = self._raw_archive_signature(path.stat())
+            cached = self.raw_archive_day_cache.pop(path, None)
+            if cached is not None and cached.signature == signature:
+                self.raw_archive_day_cache[path] = cached
+                return cached
+            with path.open("r", encoding="utf-8-sig", newline="") as source:
+                opened_signature = self._raw_archive_signature(os.fstat(source.fileno()))
+                reader = csv.DictReader(source)
+                fieldnames = tuple(reader.fieldnames or ())
+                if fieldnames not in (RAW_CSV_FIELDS, LEGACY_RAW_CSV_FIELDS):
+                    raise DashboardError(
+                        f"Raw CSV 열 형식이 올바르지 않습니다: {path.name}"
+                    )
+                legacy_format = fieldnames == LEGACY_RAW_CSV_FIELDS
+                for row in reader:
+                    raw_json = row.get("raw_json")
+                    identity = row.get("event_identity")
+                    if not raw_json or not identity:
+                        raise DashboardError(
+                            f"Raw CSV 이벤트 행이 비어 있습니다: {path.name}"
+                        )
+                    event = json.loads(raw_json)
+                    if not isinstance(event, dict):
+                        raise DashboardError(
+                            f"Raw CSV 이벤트 형식이 올바르지 않습니다: {path.name}"
+                        )
+                    event.setdefault(
+                        "deviceId",
+                        row.get("device_id" if legacy_format else "deviceId") or "",
+                    )
+                    event_time = evt_time(event)
+                    if event_time is None or event_time.date().isoformat() != path.stem:
+                        raise DashboardError(
+                            f"Raw CSV 날짜와 이벤트 시각이 일치하지 않습니다: {path.name}"
+                        )
+                    if (
+                        not legacy_format
+                        and row.get("time") != event_time.strftime("%Y-%m-%d %H:%M:%S")
+                    ):
+                        raise DashboardError(
+                            f"Raw CSV 표시 시각이 원본 이벤트와 일치하지 않습니다: {path.name}"
+                        )
+                    if self._raw_event_identity(event) != identity:
+                        raise DashboardError(
+                            f"Raw CSV 이벤트 식별값이 올바르지 않습니다: {path.name}"
+                        )
+                    events[identity] = event
+            day = RawArchiveDay(signature, events, legacy_format)
+            # Windows can report a different creation time for a path and its open handle.
+            if (
+                opened_signature[1:] == signature[1:]
+                and signature == self._raw_archive_signature(path.stat())
+                and signature[-1] <= RAW_ARCHIVE_CACHE_BYTES
+            ):
+                self.raw_archive_day_cache[path] = day
+                while (
+                    len(self.raw_archive_day_cache) > ROOM_REPORT_CACHE_SIZE
+                    or sum(item.signature[-1] for item in self.raw_archive_day_cache.values()) > RAW_ARCHIVE_CACHE_BYTES
+                ):
+                    del self.raw_archive_day_cache[next(iter(self.raw_archive_day_cache))]
+        except DashboardError:
+            raise
+        except (OSError, UnicodeError, csv.Error, json.JSONDecodeError) as e:
+            log_error("read raw history archive", e)
+            raise DashboardError(
+                f"Raw CSV 파일을 읽을 수 없습니다: {path.name}"
+            ) from e
+        return day
+
+    def _raw_archive_directories(self) -> list[Path]:
+        directories = []
+        for directory in (RAW_CSV_DIR, RAW_CSV_FALLBACK_DIR):
+            if directory is not None and directory not in directories:
+                directories.append(directory)
+        return directories
+
+    def _write_raw_archive_day(
+        self,
+        event_date: date,
+        events: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        directories = self._raw_archive_directories()
+        primary_directory = directories[0]
+        filename = f"{event_date.isoformat()}.csv"
+        stored_days = {}
+        merged = {}
+        for directory in directories:
+            path = directory / filename
+            try:
+                if path.exists():
+                    day = self._read_raw_archive_day(path)
+                    stored_days[directory] = day
+                    merged.update(day.events)
+            except DashboardError as e:
+                if (
+                    directory == primary_directory
+                    and len(directories) > 1
+                    and isinstance(e.__cause__, OSError)
+                ):
+                    log_error("read primary Raw CSV archive; trying local fallback", e)
+                    continue
+                raise
+            except OSError as e:
+                if directory == primary_directory and len(directories) > 1:
+                    log_error("check primary Raw CSV archive; trying local fallback", e)
+                    continue
+                raise DashboardError(
+                    f"Raw CSV 파일을 확인할 수 없습니다: {path.name}"
+                ) from e
+
+        merged.update(events)
+        last_error = None
+        for index, directory in enumerate(directories):
+            try:
+                stored = stored_days.get(directory)
+                if stored is None or stored.legacy or stored.events != merged:
+                    self._write_raw_archive_day_file(directory / filename, event_date, merged)
+                with self.lock:
+                    if RAW_CSV_DIR is None:
+                        self.raw_archive_last_storage = "local"
+                    elif directory == RAW_CSV_DIR:
+                        self.raw_archive_pending_sync_dates.discard(event_date)
+                        self.raw_archive_last_storage = (
+                            "fallback"
+                            if self.raw_archive_pending_sync_dates
+                            else "network"
+                        )
+                    else:
+                        self.raw_archive_pending_sync_dates.add(event_date)
+                        self.raw_archive_last_storage = "fallback"
+                return merged
+            except DashboardError as e:
+                if index == 0 and len(directories) > 1 and isinstance(e.__cause__, OSError):
+                    last_error = e
+                    log_error("write primary Raw CSV archive; using local fallback", e)
+                    continue
+                raise
+
+        if last_error is not None:
+            raise last_error
+        return merged
+
+    def _write_raw_archive_day_file(
+        self,
+        path: Path,
+        event_date: date,
+        events: dict[str, dict[str, Any]],
+    ) -> None:
+        temp_path = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8-sig",
+                newline="",
+                dir=path.parent,
+                prefix=f".{event_date.isoformat()}-",
+                suffix=".tmp",
+                delete=False,
+            ) as output:
+                temp_path = Path(output.name)
+                writer = csv.DictWriter(output, fieldnames=RAW_CSV_FIELDS)
+                writer.writeheader()
+                for identity, event in sorted(
+                    events.items(),
+                    key=lambda item: (
+                        str(evt_time(item[1]) or ""),
+                        did(item[1]),
+                        item[0],
+                    ),
+                    reverse=True,
+                ):
+                    event_time = evt_time(event)
+                    value = event.get("value")
+                    value_text = (
+                        json.dumps(value, ensure_ascii=False, sort_keys=True)
+                        if isinstance(value, (dict, list))
+                        else "" if value is None else str(value)
+                    )
+                    writer.writerow({
+                        "time": event_time.strftime("%Y-%m-%d %H:%M:%S") if event_time else "",
+                        "deviceId": did(event),
+                        "deviceName": str(event.get("deviceName") or ""),
+                        "component": str(event.get("component") or event.get("componentId") or "main"),
+                        "capability": str(event.get("capability") or event.get("capabilityId") or ""),
+                        "attribute": str(event.get("attribute") or event.get("attributeName") or ""),
+                        "value": value_text,
+                        "unit": str(event.get("unit") or ""),
+                        "epoch": "" if event.get("epoch") is None else event.get("epoch"),
+                        "hash": str(event.get("hash") or ""),
+                        "event_identity": identity,
+                        "raw_json": json.dumps(
+                            event,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            default=str,
+                        ),
+                    })
+            os.replace(temp_path, path)
+            self.raw_archive_day_cache.pop(path, None)
+            temp_path = None
+        except (OSError, csv.Error) as e:
+            log_error("write raw history archive", e)
+            raise DashboardError(
+                f"Raw CSV 파일을 저장할 수 없습니다: {path.name}"
+            ) from e
+        finally:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError as e:
+                    log_error("remove temporary raw history archive", e)
+
+    def _save_raw_history(
+        self,
+        data: dict[str, list[dict[str, Any]]],
+        start: datetime,
+        end: datetime,
+    ) -> dict[date, dict[str, dict[str, Any]]]:
+        daily_events: dict[date, dict[str, dict[str, Any]]] = defaultdict(dict)
+        for device_id, device_events in data.items():
+            for raw_event in device_events:
+                event = dict(raw_event)
+                event.setdefault("deviceId", device_id)
+                event_time = evt_time(event)
+                if event_time is None or not start <= event_time < end:
+                    continue
+                identity = self._raw_event_identity(event)
+                daily_events[event_time.date()][identity] = event
+
+        archived_days = {}
+        for event_date, events in daily_events.items():
+            archived_days[event_date] = self._write_raw_archive_day(event_date, events)
+        return archived_days
+
+    def _load_raw_history(
+        self,
+        device_ids: set[str],
+        start: datetime,
+        end: datetime,
+        *,
+        cached_days: dict[date, dict[str, dict[str, Any]]] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        archived = {device_id: [] for device_id in device_ids}
+        current_date = start.date()
+        last_date = (end - timedelta(microseconds=1)).date()
+        directories = self._raw_archive_directories()
+        primary_directory = directories[0]
+        cached_days = cached_days or {}
+        while current_date <= last_date:
+            if current_date in cached_days:
+                day_events = cached_days[current_date]
+            else:
+                day_events = {}
+                for directory in directories:
+                    path = directory / f"{current_date.isoformat()}.csv"
+                    try:
+                        if path.exists():
+                            day_events.update(self._read_raw_archive_day(path).events)
+                    except DashboardError as e:
+                        if (
+                            directory == primary_directory
+                            and len(directories) > 1
+                            and isinstance(e.__cause__, OSError)
+                        ):
+                            log_error("read primary Raw CSV archive; trying local fallback", e)
+                            continue
+                        raise
+                    except OSError as e:
+                        if directory == primary_directory and len(directories) > 1:
+                            log_error("check primary Raw CSV archive; trying local fallback", e)
+                            continue
+                        raise DashboardError(
+                            f"Raw CSV 파일을 확인할 수 없습니다: {path.name}"
+                        ) from e
+
+            for event in day_events.values():
+                device_id = did(event)
+                if device_id not in archived:
+                    continue
+                event_time = evt_time(event)
+                if event_time is not None and start <= event_time < end:
+                    archived[device_id].append(event)
+            current_date += timedelta(days=1)
+        return archived
+
+    def _archive_and_merge_history(
+        self,
+        data: dict[str, list[dict[str, Any]]],
+        start: datetime,
+        end: datetime,
+        per_device_limit: int,
+    ) -> tuple[dict[str, list[dict[str, Any]]], int]:
+        with self.raw_archive_lock:
+            current = self._history_range_view(data, start, end, per_device_limit)
+            cached_days = self._save_raw_history(current, start, end)
+            archived = self._load_raw_history(
+                set(current),
+                start,
+                end,
+                cached_days=cached_days,
+            )
+            merged = self._history_range_view(
+                self._merge_history_data(current, archived),
+                start,
+                end,
+                per_device_limit,
+            )
+        current_identities = {
+            device_id: {
+                self._event_identity(event)
+                for event in events
+            }
+            for device_id, events in current.items()
+        }
+        restored = sum(
+            1
+            for device_id, events in merged.items()
+            for event in events
+            if self._event_identity(event) not in current_identities.get(device_id, set())
+        )
+        return merged, restored
+
+    def _mark_raw_archive_capture_if_covered(
+        self,
+        location_id: str,
+        room_id: str,
+        start: datetime,
+        end: datetime,
+        now: datetime | None = None,
+    ) -> None:
+        now = now or datetime.now(KST)
+        if (
+            start > end - LIVE_HISTORY_RETENTION
+            or end < now - timedelta(hours=6)
+            or end > now + timedelta(minutes=5)
+        ):
+            return
+
+        key = (location_id, room_id)
+        with self.lock:
+            self.raw_archive_last_capture[key] = now.date()
+
+    def _report_query_running(self) -> bool:
+        return any(job.get("status") in ("queued", "running") and not job.get("superseded")
+                   for job in self.jobs.values())
+
+    def _capture_daily_raw_history_if_due(
+        self,
+        now: datetime | None = None,
+    ) -> None:
+        now = now or datetime.now(KST)
+        if now.hour < 3:
+            return
+
+        with self.lock:
+            snapshot = self.active_report
+            if snapshot is None or self._report_query_running():
+                return
+
+            report = snapshot.report
+            location_id = str(report.get("selectedLocationId") or "")
+            room_id = str(report.get("selectedRoomId") or "")
+            if not location_id or not room_id:
+                return
+
+            key = (location_id, room_id)
+            if (
+                self.raw_archive_last_capture.get(key) == now.date()
+                or key in self.raw_archive_daily_inflight
+            ):
+                return
+
+            last_attempt = self.raw_archive_last_attempt.get(key)
+            if last_attempt and now - last_attempt < timedelta(minutes=30):
+                return
+
+            self.raw_archive_last_attempt[key] = now
+            self.raw_archive_daily_inflight.add(key)
+
+        def check_report_priority(*_args) -> None:
+            with self.lock:
+                if self.active_report is not snapshot or self._report_query_running():
+                    raise ArchiveCaptureDeferred
+
+        try:
+            devices, _, _ = self._select_devices(location_id, room_id)
+            if not devices:
+                raise DashboardError("Raw CSV 일일 보관 대상 장치가 없습니다.")
+
+            end = now.replace(second=0, microsecond=0)
+            start = end - LIVE_HISTORY_RETENTION
+            data = self.fetch_device_histories(
+                devices,
+                start,
+                end,
+                per_device_limit=MAX_DEVICE_HISTORY,
+                progress_cb=check_report_priority,
+                page_options={"check_connection": check_report_priority},
+            )
+            check_report_priority()
+            with self.raw_archive_lock:
+                self._save_raw_history(data, start, end)
+
+            with self.lock:
+                self.raw_archive_last_capture[key] = now.date()
+        except ArchiveCaptureDeferred:
+            with self.lock:
+                self.raw_archive_last_attempt.pop(key, None)
+        except Exception as e:
+            log_error("daily raw history archive", e)
+        finally:
+            with self.lock:
+                self.raw_archive_daily_inflight.discard(key)
+
+    def start_raw_archive_scheduler(self) -> None:
+        if self.demo:
+            return
+        with self.lock:
+            if self.raw_archive_scheduler_started:
+                return
+            self.raw_archive_scheduler_started = True
+
+        def run() -> None:
+            while not self.raw_archive_scheduler_stop.wait(60):
+                self._capture_daily_raw_history_if_due()
+
+        threading.Thread(
+            target=run,
+            name="raw-history-archive",
+            daemon=True,
+        ).start()
+
     def _filter_history_to_range(
         self,
         data: dict[str, list[dict[str, Any]]],
@@ -1202,6 +1640,53 @@ class State:
                     keep.append(e)
             filtered[device_id] = keep
         return filtered
+
+    @staticmethod
+    def _live_history_cutoff() -> datetime:
+        return datetime.now(KST).replace(second=0, microsecond=0) - LIVE_HISTORY_RETENTION
+
+    def _load_saved_history_cache(self, key: tuple) -> dict[str, Any] | None:
+        if not HISTORY_REFRESH_DB.is_file():
+            return None
+        try:
+            with closing(sqlite3.connect(HISTORY_REFRESH_DB, timeout=0.25)) as db:
+                row = db.execute(
+                    "SELECT start_time, end_time, events, saved_at FROM history_cache WHERE scope = ?",
+                    (json.dumps(key, separators=(",", ":")),),
+                ).fetchone()
+            if row:
+                return {"start": datetime.fromisoformat(row[0]), "end": datetime.fromisoformat(row[1]),
+                        "data": json.loads(row[2]), "saved_at": datetime.fromtimestamp(row[3], KST)}
+        except (OSError, ValueError, sqlite3.Error) as e:
+            log_error("load saved SmartThings history cache", e)
+        return None
+
+    def _remember_history_cache(
+        self, cache: dict, key: tuple, start: datetime, end: datetime,
+        data: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        with self.lock:
+            cache[key] = {"start": start, "end": end, "data": data}
+            if self.demo or cache is not self.history_cache:
+                return
+            rows = self._history_range_view(data, start, end, key[-1])
+            try:
+                with closing(sqlite3.connect(HISTORY_REFRESH_DB, timeout=0.25)) as db, db:
+                    db.execute(
+                        "CREATE TABLE IF NOT EXISTS history_cache ("
+                        "scope TEXT PRIMARY KEY, start_time TEXT, end_time TEXT, events TEXT, saved_at REAL)"
+                    )
+                    db.execute(
+                        "INSERT OR REPLACE INTO history_cache VALUES (?, ?, ?, ?, ?)",
+                        (json.dumps(key, separators=(",", ":")), start.isoformat(), end.isoformat(),
+                         json.dumps(rows, ensure_ascii=False, separators=(",", ":")), time.time()),
+                    )
+                    db.execute(
+                        "DELETE FROM history_cache WHERE scope IN (SELECT scope FROM history_cache "
+                        "ORDER BY saved_at DESC, rowid DESC LIMIT -1 OFFSET ?)", (ROOM_REPORT_CACHE_SIZE,),
+                    )
+            except (OSError, ValueError, sqlite3.Error) as e:
+                log_error("save SmartThings history cache", e)
 
     def get_history_with_incremental_cache(
         self,
@@ -1235,21 +1720,21 @@ class State:
         with self.lock:
             cache = self.comparison_history_cache if comparison else self.history_cache
             cached = cache.get(key)
+            if cached is None and not comparison and not self.demo:
+                cached = self._load_saved_history_cache(key)
+                if cached is not None and end >= cached["end"]:
+                    settled_at = cached["saved_at"] - HISTORY_REFRESH_OVERLAP
+                    cached["end"] = max(cached["start"], min(cached["end"], settled_at))
 
         if not cached or "start" not in cached or "end" not in cached:
-            data = self.fetch_device_histories(
+            data = self.fetch_device_histories_range(
                 devices,
                 start,
                 end,
                 per_device_limit=per_device_limit,
                 progress_cb=progress_cb,
             )
-            with self.lock:
-                cache[key] = {
-                    "start": start,
-                    "end": end,
-                    "data": data,
-                }
+            self._remember_history_cache(cache, key, start, end, data)
             return (
                 self._history_range_view(data, start, end, per_device_limit),
                 "full",
@@ -1274,12 +1759,7 @@ class State:
                 per_device_limit=per_device_limit,
                 progress_cb=progress_cb,
             )
-            with self.lock:
-                cache[key] = {
-                    "start": start,
-                    "end": end,
-                    "data": data,
-                }
+            self._remember_history_cache(cache, key, start, end, data)
             return (
                 self._history_range_view(data, start, end, per_device_limit),
                 "range",
@@ -1310,12 +1790,7 @@ class State:
                     per_device_limit=per_device_limit,
                     progress_cb=progress_cb,
                 )
-                with self.lock:
-                    cache[key] = {
-                        "start": start,
-                        "end": end,
-                        "data": data,
-                    }
+                self._remember_history_cache(cache, key, start, end, data)
                 return (
                     self._history_range_view(data, start, end, per_device_limit),
                     "range",
@@ -1384,17 +1859,10 @@ class State:
 
             new_cache_start = start
 
-        # Cache에는 merge된 원본 Event를 유지한다.
-        # Report 반환 시에만 조회범위 필터 + Device 상한을 적용한다.
-        with self.lock:
-            cache[key] = {
-                "start": min(new_cache_start, start),
-                "end": max(new_cache_end, end),
-                "data": merged,
-            }
-
         # 요청 범위가 기존 캐시 내부이고 추가 조회가 없었던 경우.
         if not details:
+            with self.lock:
+                cache[key] = cached
             if progress_cb:
                 progress_cb(1, 1, "기존 History cache에서 재집계")
             return (
@@ -1405,6 +1873,7 @@ class State:
                 "요청범위가 기존 cache 내부 · API 호출 없음",
             )
 
+        self._remember_history_cache(cache, key, min(new_cache_start, start), max(new_cache_end, end), merged)
         return (
             self._history_range_view(
                 merged, start, end, per_device_limit
@@ -1676,22 +2145,46 @@ class State:
         if progress_cb:
             progress_cb(0, 1, "Device History 조회범위 확인 중")
 
-        try:
-            data, query_mode, query_detail = self.get_history_with_incremental_cache(
-                location_id,
-                room_id,
-                devices,
-                start,
-                end,
-                limit,
-                progress_cb=progress_cb,
-                comparison=comparison,
-            )
-        except Exception as e:
-            if isinstance(e, DashboardError) and str(e) == "SUPERSEDED":
-                raise
-            log_error("get_history_with_incremental_cache", e)
-            raise DashboardError(f"Device History 조회 실패: {e}") from e
+        live_start = start if self.demo else max(start, self._live_history_cutoff())
+        if live_start >= end:
+            data = {did(device): [] for device in devices}
+            query_mode = "archive"
+            query_detail = "최근 7일보다 오래된 범위 · 보관 Raw CSV 조회"
+        else:
+            try:
+                data, query_mode, query_detail = self.get_history_with_incremental_cache(
+                    location_id,
+                    room_id,
+                    devices,
+                    live_start,
+                    end,
+                    limit,
+                    progress_cb=progress_cb,
+                    comparison=comparison,
+                )
+            except Exception as e:
+                if isinstance(e, DashboardError) and str(e) == "SUPERSEDED":
+                    raise
+                log_error("get_history_with_incremental_cache", e)
+                raise DashboardError(f"Device History 조회 실패: {e}") from e
+            if live_start > start:
+                query_detail += " · 최근 7일 이전은 Raw CSV 조회"
+
+        raw_archive_restored_count = 0
+        warning = ""
+        if not self.demo:
+            try:
+                data, raw_archive_restored_count = self._archive_and_merge_history(
+                    data, start, end, limit
+                )
+            except (DashboardError, OSError) as e:
+                log_error("raw history archive", e)
+                warning = "Raw CSV 보관·복원에 실패해 보관 이력을 포함하지 못했습니다."
+            else:
+                if not comparison:
+                    self._mark_raw_archive_capture_if_covered(location_id, room_id, start, end)
+        if raw_archive_restored_count or (live_start > start and not warning):
+            query_detail += f" · Raw CSV 복원 {raw_archive_restored_count}건"
 
         camera_ids = {
             did(d) for d in devices
@@ -1873,9 +2366,10 @@ class State:
             "rawEventCount": len(raw_rows),
             "queryMode": query_mode,
             "queryDetail": query_detail,
+            "rawArchiveRestoredCount": raw_archive_restored_count,
             "errors": errors,
             "generatedAt": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
-            "warning": "",
+            "warning": warning,
         }
         # Comparison uses event counts. Health comes from the current report.
         if not comparison:
@@ -2015,7 +2509,7 @@ class State:
                     old_job["superseded"] = True
                     old_job["message"] = "새 Room 선택으로 이전 조회 중단"
 
-            if cached is not None:
+            if cached is not None and not cached.report.get("warning"):
                 self.active_report = cached
                 result = dict(cached.report)
                 result["queryMode"] = "cache"
@@ -2123,13 +2617,29 @@ class State:
             raise DashboardError("무인시간 날짜/시간 형식을 확인하세요.") from e
 
     @staticmethod
-    def _load_idle_event_reviews() -> dict[str, str]:
+    def _load_idle_event_reviews() -> dict[str, IdleEventReview]:
         if not IDLE_REVIEW_DB.exists():
             return {}
         try:
             with closing(sqlite3.connect(IDLE_REVIEW_DB)) as db:
                 db.execute(IDLE_REVIEW_SCHEMA)
-                return dict(db.execute("SELECT event_id, decision FROM idle_event_reviews"))
+                db.execute(IDLE_REVIEW_NOTES_SCHEMA)
+                rows = db.execute("""
+                    WITH event_ids AS (
+                        SELECT event_id FROM idle_event_reviews
+                        UNION
+                        SELECT event_id FROM idle_event_review_notes
+                    )
+                    SELECT event_ids.event_id, COALESCE(review.decision, 'auto'),
+                           COALESCE(notes.firmware_version, ''), COALESCE(notes.remark, '')
+                    FROM event_ids
+                    LEFT JOIN idle_event_reviews AS review USING (event_id)
+                    LEFT JOIN idle_event_review_notes AS notes USING (event_id)
+                """)
+                return {
+                    event_id: IdleEventReview(decision, firmware_version, remark)
+                    for event_id, decision, firmware_version, remark in rows
+                }
         except sqlite3.Error as e:
             raise DashboardError("저장된 오탐 판정을 읽을 수 없습니다.") from e
 
@@ -2143,9 +2653,19 @@ class State:
             raise DashboardError("오탐 판정을 저장할 이벤트를 확인하세요.")
         if decision not in ("confirmed", "excluded", "auto"):
             raise DashboardError("오탐 확정, 오탐 제외 또는 자동 판정을 선택하세요.")
+        notes = {}
+        for field, limit in IDLE_REVIEW_NOTE_LIMITS.items():
+            if field not in data:
+                continue
+            value = data[field]
+            if not isinstance(value, str) or len(value) > limit:
+                label = "펌웨어 버전" if field == "firmwareVersion" else "Remark"
+                raise DashboardError(f"{label}은 최대 {limit}자까지 입력할 수 있습니다.")
+            notes[field] = value.strip()
         try:
             with closing(sqlite3.connect(IDLE_REVIEW_DB)) as db, db:
                 db.execute(IDLE_REVIEW_SCHEMA)
+                db.execute(IDLE_REVIEW_NOTES_SCHEMA)
                 if decision == "auto":
                     db.execute("DELETE FROM idle_event_reviews WHERE event_id = ?", (event_id,))
                 else:
@@ -2154,6 +2674,22 @@ class State:
                         "ON CONFLICT(event_id) DO UPDATE SET decision = excluded.decision",
                         (event_id, decision),
                     )
+                if notes:
+                    previous = db.execute(
+                        "SELECT firmware_version, remark FROM idle_event_review_notes WHERE event_id = ?",
+                        (event_id,),
+                    ).fetchone() or ("", "")
+                    firmware_version = notes.get("firmwareVersion", previous[0])
+                    remark = notes.get("remark", previous[1])
+                    if firmware_version or remark:
+                        db.execute(
+                            "INSERT INTO idle_event_review_notes (event_id, firmware_version, remark) VALUES (?, ?, ?) "
+                            "ON CONFLICT(event_id) DO UPDATE SET firmware_version = excluded.firmware_version, "
+                            "remark = excluded.remark",
+                            (event_id, firmware_version, remark),
+                        )
+                    else:
+                        db.execute("DELETE FROM idle_event_review_notes WHERE event_id = ?", (event_id,))
         except sqlite3.Error as e:
             raise DashboardError("오탐 판정을 PC에 저장할 수 없습니다.") from e
         return {"eventId": event_id, "decision": decision}
@@ -2283,6 +2819,7 @@ class State:
         missed_events = []
         reviews = self._load_idle_event_reviews()
         online_ids = set()
+        presence_detections_by_date: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
         entry_checks = entry_checks or {}
         automatic_entries = automatic_entries or {}
         camera_entries = camera_entries or []
@@ -2308,7 +2845,9 @@ class State:
                     continue
                 dt = evt_time(event)
                 if dt is not None:
-                    presence_events.append((dt, kind == "presence_present", event))
+                    present = kind == "presence_present"
+                    presence_events.append((dt, present, event))
+                    presence_detections_by_date[dt.date().isoformat()][device_id] += 1
             if not presence_events and not {"presenceSensor", "motionSensor"}.intersection(self._extract_capabilities(device)):
                 continue
             if state == "ONLINE":
@@ -2327,11 +2866,16 @@ class State:
                 entry_window = automatic_entries.get(day["date"])
                 exit_times = camera_exits.get(day["date"], [])
                 idle_end = window["end"]
-                start = bisect_right(times, window["start"])
+                # Full-day schedules include midnight. Camera and manual windows keep
+                # the departure boundary outside their false-alarm interval.
+                if window.get("scheduleType") in ("weekend", "holiday", "weekend-holiday"):
+                    start = bisect_left(times, window["start"])
+                else:
+                    start = bisect_right(times, window["start"])
                 end = bisect_left(times, idle_end)
-                if entry_window is not None and idle_end == entry_window.entry:
-                    # Presence can arrive after the camera's entry. Keep that
-                    # tolerance outside the measured idle time and false rate.
+                if entry_window is not None and idle_end == entry_window.earliest:
+                    # The confirmed idle interval ends at the start of entry tolerance.
+                    # Match the transition separately without extending the idle duration.
                     if entry_window.latest < entry_window.scope_end:
                         end = bisect_right(times, entry_window.latest)
                     else:
@@ -2360,6 +2904,9 @@ class State:
                                 verdict, reason = CAMERA_PRESENT_RULES[camera_reason]
                         if verdict == "오탐" and entry_window is not None:
                             camera_reason, camera_time = "after_exit", entry_window.preceding_exit
+                            verdict, reason = CAMERA_PRESENT_RULES[camera_reason]
+                        elif verdict == "오탐" and window.get("cameraOpenEnded") and exit_times:
+                            camera_reason, camera_time = "after_exit", exit_times[-1]
                             verdict, reason = CAMERA_PRESENT_RULES[camera_reason]
                         time_text = dt.strftime("%Y-%m-%d %H:%M:%S")
                         value = event.get("value")
@@ -2393,8 +2940,16 @@ class State:
                                 row["capability"], row["attribute"], row["value"],
                             )
                             review_id = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
-                            decision = reviews.get(review_id, "auto")
-                            row.update(reviewId=review_id, reviewDecision=decision)
+                            review = reviews.get(review_id)
+                            decision = review.decision if review else "auto"
+                            row.update(
+                                reviewId=review_id, reviewDecision=decision,
+                                firmwareVersion=review.firmware_version if review else "",
+                                remark=review.remark if review else "",
+                            )
+                            row["judgmentReason"] = idle_judgment_reason(
+                                row["judgmentReason"], decision
+                            )
                             exit_index = bisect_right(not_present_times, dt)
                             if exit_index < len(not_present_times):
                                 sensor_exit = not_present_times[exit_index]
@@ -2546,6 +3101,10 @@ class State:
             "onlineSensorSummary": online_summary,
             "onlineSensorIds": sorted(online_ids),
             "daily": daily,
+            "presenceDetectionsByDate": {
+                event_date: dict(device_counts)
+                for event_date, device_counts in presence_detections_by_date.items()
+            },
             "devices": device_results,
             "falseEvents": false_events,
             "excludedEvents": excluded_events,
@@ -2577,7 +3136,7 @@ class State:
                 location_id, room_id, devices, report_start_s, report_end_s, report_start, report_end, limit
             )
 
-        camera = self._camera_person_crosscheck(location_id, room_id, devices, history, report_start, limit)
+        camera = self._camera_person_crosscheck(location_id, room_id, devices, history, report_start, report_end, limit)
         camera_id = camera["cameraId"]
         if device_states is None:
             device_states = self._idle_device_states(
@@ -2675,6 +3234,8 @@ class State:
         apply_start_date_s: str = "",
         apply_end_date_s: str = "",
         schedule_bounds: tuple[datetime, datetime] | None = None,
+        apply_weekends: bool = False,
+        apply_holidays: bool = False,
     ) -> list[dict[str, Any]]:
         """조회기간에 걸치는 일별 무인시간대를 생성한다.
 
@@ -2728,12 +3289,39 @@ class State:
             day = report_start.date() - timedelta(days=1)
             last_day = report_end.date()
 
+        public_holidays: set[date] = set()
+        if apply_holidays:
+            public_holidays = set(holidays.country_holidays(
+                "KR",
+                years=range(day.year, last_day.year + 1),
+                observed=True,
+            ))
+
         while day <= last_day:
-            raw_start = datetime.combine(day, start_t).replace(tzinfo=KST)
-            if end_t > start_t:
-                raw_end = datetime.combine(day, end_t).replace(tzinfo=KST)
+            is_weekend = apply_weekends and day.weekday() >= 5
+            is_holiday = apply_holidays and day in public_holidays
+            if is_weekend or is_holiday:
+                raw_start = datetime.combine(day, datetime_time.min).replace(tzinfo=KST)
+                raw_end = datetime.combine(day + timedelta(days=1), datetime_time.min).replace(tzinfo=KST)
+                schedule_type = "weekend-holiday" if is_weekend and is_holiday else (
+                    "weekend" if is_weekend else "holiday"
+                )
             else:
-                raw_end = datetime.combine(day + timedelta(days=1), end_t).replace(tzinfo=KST)
+                raw_start = datetime.combine(day, start_t).replace(tzinfo=KST)
+                if end_t > start_t:
+                    raw_end = datetime.combine(day, end_t).replace(tzinfo=KST)
+                else:
+                    raw_end = datetime.combine(day + timedelta(days=1), end_t).replace(tzinfo=KST)
+
+                next_day = day + timedelta(days=1)
+                next_is_special = (
+                    (apply_weekends and next_day.weekday() >= 5)
+                    or (apply_holidays and next_day in public_holidays)
+                )
+                if next_is_special:
+                    next_midnight = datetime.combine(next_day, datetime_time.min).replace(tzinfo=KST)
+                    raw_end = min(raw_end, next_midnight)
+                schedule_type = "daily"
 
             clipped_start = max(raw_start, clip_start)
             clipped_end = min(raw_end, clip_end)
@@ -2741,6 +3329,7 @@ class State:
             if clipped_end > clipped_start:
                 windows.append({
                     "date": day.isoformat(),
+                    "scheduleType": schedule_type,
                     "start": clipped_start,
                     "end": clipped_end,
                     "rawStart": clipped_start if schedule_bounds is not None else raw_start,
@@ -2766,16 +3355,25 @@ class State:
         apply_end_date_s: str = "",
         schedule_bounds: tuple[datetime, datetime] | None = None,
         *,
+        apply_weekends: bool = False,
+        apply_holidays: bool = False,
         history: dict[str, list[dict[str, Any]]] | None = None,
         device_states: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         if not self.inventory:
             raise DashboardError("먼저 SmartThings에 연결하세요.")
+        if self._idle_effective_mode(location_id, room_id, "schedule") == "camera":
+            return self.analyze_idle_camera_auto(
+                location_id, room_id, report_start_s, report_end_s, limit,
+                schedule_start_hm, schedule_end_hm, apply_start_date_s, apply_end_date_s,
+                schedule_bounds, history=history, device_states=device_states,
+            )
         report_start = self._parse_idle_datetime(report_start_s)
         report_end = self._parse_idle_datetime(report_end_s)
         windows = self._idle_schedule_windows(
             report_start, report_end, schedule_start_hm, schedule_end_hm,
             apply_start_date_s, apply_end_date_s, schedule_bounds,
+            apply_weekends, apply_holidays,
         )
         if not windows:
             raise DashboardError("현재 조회기간에 적용 가능한 무인시간대가 없습니다.")
@@ -2789,7 +3387,27 @@ class State:
             "scheduleDateStart": apply_start_date_s or report_start.date().isoformat(),
             "scheduleDateEnd": apply_end_date_s or report_end.date().isoformat(),
             "overnight": schedule_end_hm <= schedule_start_hm,
+            "applyWeekends": apply_weekends,
+            "applyHolidays": apply_holidays,
         }
+
+    @staticmethod
+    def _idle_camera_day_windows(
+        report_start: datetime,
+        report_end: datetime,
+        apply_start_date_s: str = "",
+        apply_end_date_s: str = "",
+        schedule_bounds: tuple[datetime, datetime] | None = None,
+    ) -> list[dict[str, Any]]:
+        return State._idle_schedule_windows(
+            report_start,
+            report_end,
+            "00:00",
+            "00:00",
+            apply_start_date_s or report_start.date().isoformat(),
+            apply_end_date_s or report_end.date().isoformat(),
+            schedule_bounds,
+        )
 
     def analyze_idle_camera_auto(
         self,
@@ -2812,14 +3430,21 @@ class State:
         1순위(실제 확인된 IP Camera Event)
         - cameraEvent/event/personDisappear = 마지막 실제 퇴실
         - 이후 cameraEvent/event/person      = 다음 최초 실제 입실
+        - 조회 종료까지 입실이 없고 최소 무활동 시간을 충족하면 진행 중 무인 구간으로 처리
 
         2순위/검증
         - motionSensor/motion/inactive = 퇴실 보조 검증
         - motionSensor/motion/active   = 입실 보조 검증
 
-        설정한 야간 시간은 카메라 Event를 찾는 탐색 기준으로만 사용하며,
-        카메라의 감지 기록은 무인구간 판정에 사용한 이벤트와 구분해서 집계한다.
+        카메라가 연동된 경우 사용자 설정 일일 시간은 무시하고,
+        날짜별로 가장 긴 유효 퇴실→입실 구간을 선택한다.
         """
+        if self._idle_effective_mode(location_id, room_id, "camera") == "schedule":
+            return self.analyze_idle_schedule(
+                location_id, room_id, report_start_s, report_end_s, limit,
+                schedule_start_hm, schedule_end_hm, apply_start_date_s, apply_end_date_s,
+                schedule_bounds, history=history, device_states=device_states,
+            )
         ctx = self._camera_cached_context(
             location_id, room_id, report_start_s, report_end_s, limit, history=history
         )
@@ -2835,26 +3460,25 @@ class State:
         min_gap_min = max(30, min(int(config.get("minGapMinutes") or 120), 720))
         margin_min = max(60, min(int(config.get("searchMarginMinutes") or 360), 720))
 
-        nominal = self._idle_schedule_windows(
+        nominal = self._idle_camera_day_windows(
             report_start,
             report_end,
-            schedule_start_hm,
-            schedule_end_hm,
             apply_start_date_s,
             apply_end_date_s,
             schedule_bounds,
         )
         if not nominal:
-            raise DashboardError("현재 조회기간에 적용 가능한 기준 야간시간대가 없습니다.")
-        analysis_start, analysis_end = schedule_bounds or (report_start, report_end)
+            raise DashboardError("현재 조회기간에 적용 가능한 분석 날짜가 없습니다.")
+        analysis_start = nominal[0]["start"]
+        analysis_end = nominal[-1]["end"]
 
         camera_rows = sorted(ctx["cameraRows"], key=lambda x: x["dt"])
         exits = [x for x in camera_rows if not x["positive"]]
         entries = [x for x in camera_rows if x["positive"]]
-        if not exits or not entries:
+        if not exits:
             raise DashboardError(
                 f"카메라 {ctx['cameraLabel']}의 {ctx['family']} Event에 "
-                "퇴실/입실 전환이 모두 존재하지 않습니다. "
+                "퇴실 전환이 존재하지 않습니다. "
                 "cameraEvent person/personDisappear 또는 motion active/inactive 기록을 확인하세요."
             )
 
@@ -2870,16 +3494,25 @@ class State:
         pairs = []
         for index, exit_event in pairs_by_entry.items():
             entry = entries[index]
-            seconds = (entry["dt"] - exit_event["dt"]).total_seconds()
+            confirmed_start = exit_event["dt"] + exit_after
+            confirmed_end = entry["dt"] - before
+            seconds = (confirmed_end - confirmed_start).total_seconds()
             if seconds >= min_gap_min * 60:
                 pairs.append((exit_event, entry, seconds))
 
+        latest_exit = exits[-1]
+        if bisect_right(entry_times, latest_exit["dt"]) == len(entries):
+            confirmed_start = latest_exit["dt"] + exit_after
+            open_seconds = (analysis_end - confirmed_start).total_seconds()
+            if open_seconds >= min_gap_min * 60:
+                pairs.append((latest_exit, None, open_seconds))
+
         resolved = []
-        resolved_entries = []
         automatic_entries = {}
         camera_exits = {}
         unresolved = []
         used_pairs = set()
+        open_interval_resolved = False
         margin = timedelta(minutes=margin_min)
 
         motion_rows = [
@@ -2902,6 +3535,8 @@ class State:
             )
 
         for w in nominal:
+            if open_interval_resolved:
+                continue
             raw_start = w["rawStart"]
             raw_end = w["rawEnd"]
             search_start = max(report_start, raw_start - margin)
@@ -2910,18 +3545,23 @@ class State:
             best_score = None
 
             for exit_ev, entry_ev, gap_sec in pairs:
-                edt, idt = exit_ev["dt"], entry_ev["dt"]
+                edt = exit_ev["dt"]
+                idt = entry_ev["dt"] if entry_ev is not None else analysis_end
+                if edt.date().isoformat() != w["date"]:
+                    continue
                 if (edt, idt) in used_pairs:
                     continue
                 if idt <= search_start or edt >= search_end:
                     continue
-                overlap_start = max(edt, raw_start)
-                overlap_end = min(idt, raw_end)
-                overlap_sec = max(0.0, (overlap_end - overlap_start).total_seconds())
-                if overlap_sec <= 0:
+                confirmed_start = edt + exit_after
+                confirmed_end = entry_ev["dt"] - before if entry_ev is not None else analysis_end
+                covered_start = max(confirmed_start, analysis_start)
+                covered_end = min(confirmed_end, analysis_end)
+                covered_seconds = (covered_end - covered_start).total_seconds()
+                if covered_seconds <= 0:
                     continue
-                # Prefer the transition that overlaps the expected idle interval the most.
-                score = (overlap_sec, gap_sec)
+                # Choose the longest valid absence beginning on this calendar date.
+                score = (covered_seconds, gap_sec)
                 if best_score is None or score > best_score:
                     best_score = score
                     best = (exit_ev, entry_ev, gap_sec)
@@ -2934,16 +3574,22 @@ class State:
                 continue
 
             exit_ev, entry_ev, gap_sec = best
-            used_pairs.add((exit_ev["dt"], entry_ev["dt"]))
+            idle_end_candidate = (
+                entry_ev["dt"] - before if entry_ev is not None else analysis_end
+            )
+            used_pairs.add((
+                exit_ev["dt"],
+                entry_ev["dt"] if entry_ev is not None else analysis_end,
+            ))
 
-            idle_start = max(exit_ev["dt"], analysis_start)
-            idle_end = min(entry_ev["dt"], analysis_end)
+            idle_start = max(exit_ev["dt"] + exit_after, analysis_start)
+            idle_end = min(idle_end_candidate, analysis_end)
             if idle_end <= idle_start:
                 unresolved.append({"date": w["date"], "reason": "카메라 무인구간이 조회범위 밖임"})
                 continue
 
             exit_motion = motion_near(exit_ev["dt"], False)
-            entry_motion = motion_near(entry_ev["dt"], True)
+            entry_motion = entry_ev is not None and motion_near(entry_ev["dt"], True)
             if ctx["family"] == "person":
                 if exit_motion and entry_motion:
                     confidence = "HIGH"
@@ -2964,26 +3610,31 @@ class State:
                 "rawEnd": idle_end,
                 "seconds": int((idle_end - idle_start).total_seconds()),
                 "cameraLastDetection": exit_ev["dt"].strftime("%Y-%m-%d %H:%M:%S"),
-                "cameraFirstDetection": entry_ev["dt"].strftime("%Y-%m-%d %H:%M:%S"),
+                "cameraFirstDetection": (
+                    entry_ev["dt"].strftime("%Y-%m-%d %H:%M:%S") if entry_ev is not None else ""
+                ),
+                "cameraOpenEnded": entry_ev is None,
                 "cameraExitEvent": event_value(exit_ev),
-                "cameraEntryEvent": event_value(entry_ev),
+                "cameraEntryEvent": event_value(entry_ev) if entry_ev is not None else "",
                 "motionExitVerified": exit_motion,
                 "motionEntryVerified": entry_motion,
                 "cameraConfidence": confidence,
                 "cameraGapSeconds": int(gap_sec),
             })
-            resolved_entries.append(entry_ev["dt"])
             if idle_start <= exit_ev["dt"] + exit_after:
                 camera_exits[w["date"]] = [exit_ev["dt"]]
-            next_exit = bisect_right(exit_times, entry_ev["dt"])
-            scope_end = min(analysis_end, exit_times[next_exit]) if next_exit < len(exit_times) else analysis_end
-            automatic_entries[w["date"]] = AutomaticEntryWindow(
-                preceding_exit=exit_ev["dt"],
-                entry=entry_ev["dt"],
-                earliest=entry_ev["dt"] - before,
-                latest=entry_ev["dt"] + after,
-                scope_end=scope_end,
-            )
+            if entry_ev is not None:
+                next_exit = bisect_right(exit_times, entry_ev["dt"])
+                scope_end = min(analysis_end, exit_times[next_exit]) if next_exit < len(exit_times) else analysis_end
+                automatic_entries[w["date"]] = AutomaticEntryWindow(
+                    preceding_exit=exit_ev["dt"],
+                    entry=entry_ev["dt"],
+                    earliest=entry_ev["dt"] - before,
+                    latest=entry_ev["dt"] + after,
+                    scope_end=scope_end,
+                )
+            else:
+                open_interval_resolved = True
 
         if not resolved:
             raise DashboardError(
@@ -2998,8 +3649,13 @@ class State:
                 devices, (location_id, room_id, report_start_s, report_end_s, ctx["limit"])
             )
         family_labels = {"person": "Person/Human", "presence": "Presence/Occupancy", "motion": "Motion"}
-        resolved_entries.sort()
-        entry_checks = self._idle_entry_checks(resolved, resolved_entries, report_start, report_end, entry_tolerances)
+        entry_checks = {}
+        for day, window in automatic_entries.items():
+            latest = window.latest
+            if window.scope_end < analysis_end:
+                latest = min(latest, window.scope_end - timedelta.resolution)
+            if analysis_start <= window.earliest <= window.entry <= latest < analysis_end:
+                entry_checks[day] = [(window.entry, window.earliest, latest)]
         result = self._summarize_idle_windows(
             devices, ctx["data"], resolved,
             device_states=device_states, entry_checks=entry_checks, limit=ctx["limit"],
@@ -3012,9 +3668,10 @@ class State:
             "roomId": room_id,
             "reportStart": report_start_s,
             "reportEnd": report_end_s,
-            "scheduleStart": schedule_start_hm,
-            "scheduleEnd": schedule_end_hm,
+            "scheduleStart": "",
+            "scheduleEnd": "",
             "mode": "cameraAuto",
+            "dailyTimesApplied": False,
             "cameraEntryCheck": entry_tolerances,
             "cameraExitCheck": exit_tolerances,
             "camera": {
@@ -3028,12 +3685,18 @@ class State:
             "unresolvedCount": len(unresolved),
             "unresolved": unresolved,
             "rule": (
-                f"카메라 퇴실 → 입실 사이 재실 감지 기준 · "
+                f"카메라 퇴실 후 {exit_tolerances['exitAfterSeconds']}초부터 "
+                f"입실 전 {entry_tolerances['entryBeforeSeconds']}초까지 재실 감지 기준 · "
                 f"입실 전 {entry_tolerances['entryBeforeSeconds']}초~후 {entry_tolerances['entryAfterSeconds']}초는 정탐"
                 f" · {self._camera_exit_rule(exit_tolerances)}"
             ),
-            "falseRateRule": "Present / (Present + Not Present) × 100",
         }
+
+    def _idle_effective_mode(self, location_id: str, room_id: str, requested_mode: str) -> str:
+        if requested_mode not in ("schedule", "camera"):
+            return requested_mode
+        config = self._camera_room_config(location_id, room_id)
+        return "camera" if str(config.get("cameraDeviceId") or "") else "schedule"
 
     def analyze_idle_overview(
         self,
@@ -3048,27 +3711,46 @@ class State:
         device_states: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         report_args = (location_id, room_id, report_start_s, report_end_s, limit)
-        if options.mode == "manual":
+        mode = self._idle_effective_mode(location_id, room_id, options.mode)
+        if mode == "manual":
             if not options.start or not options.end:
                 raise DashboardError("마지막 실제 퇴실과 최초 실제 입실 시각을 입력하세요.")
             start, end = options.start, options.end
             result = self.analyze_idle_false_alarms(
                 *report_args, start, end, history=history, device_states=device_states
             )
-        elif options.mode in ("schedule", "camera"):
+        elif mode in ("schedule", "camera"):
             if bool(options.start) != bool(options.end):
                 raise DashboardError("분석 기간의 시작과 종료를 모두 입력하세요.")
             start = options.start or report_start_s
             end = options.end or report_end_s
-            analyze = self.analyze_idle_camera_auto if options.mode == "camera" else self.analyze_idle_schedule
-            schedule_args = (*report_args, options.daily_start, options.daily_end)
+            analyze = self.analyze_idle_camera_auto if mode == "camera" else self.analyze_idle_schedule
+            schedule_args = (
+                (*report_args, "", "")
+                if mode == "camera"
+                else (*report_args, options.daily_start, options.daily_end)
+            )
+            apply_weekends = options.apply_weekends
+            apply_holidays = options.apply_holidays
             if len(start) == len(end) == 10:
                 # Date selections include both starting dates of the recurring windows.
-                result = analyze(*schedule_args, start, end, history=history, device_states=device_states)
+                schedule_options = (
+                    {"apply_weekends": apply_weekends, "apply_holidays": apply_holidays}
+                    if mode == "schedule" and options.mode == "schedule" else {}
+                )
+                result = analyze(
+                    *schedule_args, start, end, **schedule_options,
+                    history=history, device_states=device_states,
+                )
             else:
                 bounds = (self._parse_idle_datetime(start), self._parse_idle_datetime(end))
+                schedule_options = (
+                    {"apply_weekends": apply_weekends, "apply_holidays": apply_holidays}
+                    if mode == "schedule" and options.mode == "schedule" else {}
+                )
                 result = analyze(
-                    *schedule_args, schedule_bounds=bounds, history=history, device_states=device_states
+                    *schedule_args, schedule_bounds=bounds, **schedule_options,
+                    history=history, device_states=device_states,
                 )
         else:
             raise DashboardError("무인시간 분석 방식을 확인하세요.")
@@ -3201,6 +3883,8 @@ class State:
                 "cameraBased": camera_based,
                 "reviewId": row["reviewId"],
                 "reviewDecision": row["reviewDecision"],
+                "firmwareVersion": row["firmwareVersion"],
+                "remark": row["remark"],
             })
         return details
 
@@ -3215,8 +3899,9 @@ class State:
     ) -> dict[str, Any]:
         start = self._parse_idle_datetime(report_start)
         end = self._parse_idle_datetime(report_end)
+        mode = self._idle_effective_mode(location_id, room_id, options.mode)
         manual_start = manual_end = ""
-        if options.mode == "manual":
+        if mode == "manual":
             idle_start = self._parse_idle_datetime(options.start)
             idle_end = self._parse_idle_datetime(options.end)
             if not start <= idle_start < idle_end <= end:
@@ -3224,7 +3909,7 @@ class State:
             duration = end - start
             manual_start = (idle_start - duration).strftime("%Y-%m-%d %H:%M:%S")
             manual_end = (idle_end - duration).strftime("%Y-%m-%d %H:%M:%S")
-        elif options.mode not in ("schedule", "camera"):
+        elif mode not in ("schedule", "camera"):
             raise DashboardError("무인시간 분석 방식을 확인하세요.")
 
         devices, _, _ = self._select_devices(location_id, room_id)
@@ -3237,15 +3922,18 @@ class State:
         period = {"start": previous_start, "end": previous_end, "manualStart": manual_start, "manualEnd": manual_end}
         config = self._camera_room_config(location_id, room_id)
         reference_id = str(config.get("cameraDeviceId") or "")
-        reference = next((d for d in devices if did(d) == reference_id), None) if reference_id else None
+        reference = self._room_reference_camera(location_id, devices, reference_id)
         history = snapshot.history
         previous_camera_events = history.get(reference_id, [])
         if reference is not None:
+            previous_from = self._parse_idle_datetime(previous_start)
+            previous_to = self._parse_idle_datetime(previous_end)
+            previous_camera_events = self._reference_camera_history(reference, history, previous_from, previous_to, limit)
             previous_camera_events = self._camera_analysis_events(
-                reference, previous_camera_events, self._parse_idle_datetime(previous_start), limit
+                reference, previous_camera_events, previous_from, limit
             )
             history = {**history, reference_id: previous_camera_events}
-        requires_person = options.mode != "camera" or (
+        requires_person = mode != "camera" or (
             reference is not None and self._camera_record_mode(reference, previous_camera_events, config) == "person"
         )
         if reference is not None and (
@@ -3259,14 +3947,19 @@ class State:
                 "devices": [],
             }
         comparison_args = (location_id, room_id, previous_start, previous_end, limit)
-        if options.mode == "manual":
+        if mode == "manual":
             result = self.analyze_idle_false_alarms(
                 *comparison_args, manual_start, manual_end, history=history, device_states=device_states
             )
         else:
-            analyze = self.analyze_idle_camera_auto if options.mode == "camera" else self.analyze_idle_schedule
+            analyze = self.analyze_idle_camera_auto if mode == "camera" else self.analyze_idle_schedule
+            daily_times = ("", "") if mode == "camera" else (options.daily_start, options.daily_end)
             result = analyze(
-                *comparison_args, options.daily_start, options.daily_end,
+                *comparison_args, *daily_times,
+                **(
+                    {"apply_weekends": options.apply_weekends, "apply_holidays": options.apply_holidays}
+                    if mode == "schedule" and options.mode == "schedule" else {}
+                ),
                 history=history, device_states=device_states,
             )
         report_devices = {row["deviceId"]: row for row in snapshot.report["devices"]}
@@ -3323,6 +4016,276 @@ class State:
         if snapshot is None:
             raise DashboardError("리포트 조회 결과를 찾을 수 없습니다. 리포트를 다시 조회하세요.")
         return snapshot
+
+    def start_timeline_recording(
+        self, job_id: str, device_id: str, device_ids: list[str] | None = None,
+    ) -> dict[str, str]:
+        if self.demo or not job_id:
+            raise DashboardError("실시간 측정 전에 Room 리포트를 조회하세요.")
+        snapshot = self._report_for_export(job_id)
+        lanes, _ = self._presence_timeline_lanes(snapshot)
+        selected = self._select_live_timeline_lanes(lanes, device_id, device_ids)
+        scope = tuple(sorted(lane["deviceId"] for lane in selected))
+        if RAW_CSV_DIR is None:
+            raise DashboardError("Raw CSV 네트워크 경로를 설정한 뒤 측정을 시작하세요.")
+
+        recording_id = uuid.uuid4().hex
+        started_at = datetime.now(KST)
+        directory = RAW_CSV_DIR / TIMELINE_CSV_FOLDER
+        path = directory / f"{started_at:%Y-%m-%d_%H%M%S}_{recording_id[:12]}.csv"
+        try:
+            # The configured archive is the parent. Only create the dedicated child.
+            directory.mkdir(exist_ok=True)
+            with path.open("x", encoding="utf-8-sig", newline="") as output:
+                csv.writer(output).writerow(TIMELINE_CSV_FIELDS)
+        except OSError as e:
+            log_error("create network timeline CSV", e)
+            raise DashboardError("네트워크 Raw CSV 폴더에 측정 파일을 만들 수 없습니다.") from e
+
+        with self.lock:
+            self.timeline_recordings[recording_id] = TimelineRecording(path, started_at, job_id, scope)
+            if len(self.timeline_recordings) > ROOM_REPORT_CACHE_SIZE:
+                del self.timeline_recordings[next(iter(self.timeline_recordings))]
+        return {"recordingId": recording_id, "filename": path.name}
+
+    def _append_timeline_recording(
+        self, recording: TimelineRecording, source: str, collected_at: datetime,
+        events: list[tuple[dict[str, Any], datetime, dict[str, Any]]],
+    ) -> str:
+        with recording.lock:
+            if recording.error:
+                return recording.error
+            rows = []
+            keys = set()
+            sampled = set()
+            for lane, at, event in events:
+                device_id = lane["deviceId"]
+                value = str(event.get("value", ""))
+                key = (source, device_id, at, value)
+                initial = source == "status" and at < recording.started_at
+                if initial and (device_id in recording.sampled_devices or device_id in sampled):
+                    continue
+                if (at < recording.started_at and not initial) or key in recording.seen or key in keys:
+                    continue
+                keys.add(key)
+                sampled.add(device_id)
+                rows.append((
+                    at.isoformat(timespec="milliseconds"), collected_at.isoformat(timespec="milliseconds"),
+                    device_id, lane["label"], event.get("component") or event.get("componentId") or "main",
+                    lane["source"], event.get("attribute") or event.get("attributeName") or "",
+                    value, source, int(initial), json.dumps(event, ensure_ascii=False, default=str),
+                ))
+            if not rows:
+                return ""
+            try:
+                with recording.path.open("a", encoding="utf-8", newline="") as output:
+                    csv.writer(output).writerows(rows)
+            except OSError as e:
+                log_error("append network timeline CSV", e)
+                recording.error = "네트워크 CSV 저장에 실패해 측정을 중지했습니다. 저장된 파일을 확인하세요."
+                return recording.error
+            recording.seen.update(keys)
+            if source == "status":
+                recording.sampled_devices.update(sampled)
+            return ""
+
+    def _presence_timeline_lanes(
+        self, snapshot: ReportSnapshot,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        report = snapshot.report
+        devices, _, _ = self._select_devices(report["selectedLocationId"], report["selectedRoomId"])
+        by_id = {did(device): device for device in devices}
+        location_id = report["selectedLocationId"]
+        config = self._camera_room_config(location_id, report["selectedRoomId"])
+        reference_id = str(config.get("cameraDeviceId") or "")
+        reference = self._room_reference_camera(location_id, devices, reference_id)
+        rows = report["devices"]
+        external_reference = reference is not None and reference_id not in by_id
+        if external_reference:
+            by_id[reference_id] = reference
+            rows = [*rows, {"deviceId": reference_id, "label": label(reference)}]
+        lanes = []
+        for row in rows:
+            key = row["deviceId"]
+            device = by_id.get(key)
+            if device is None:
+                continue
+            history = snapshot.history.get(key, [])
+            caps = self._extract_capabilities(device) | {
+                str(event.get("capability") or event.get("capabilityId") or "") for event in history
+            }
+            camera = key == reference_id or self._is_camera_device(device, history)
+            source = next((cap for cap in (
+                ("cameraEvent",) if camera else ("presenceSensor", "motionSensor")
+            ) if cap in caps), "")
+            if source:
+                lanes.append({
+                    "deviceId": key, "label": row["label"], "source": source,
+                    "reference": key == reference_id, "truncated": bool(row.get("truncated")),
+                    "room": str(device.get("roomName") or ""),
+                    "otherRoom": key == reference_id and external_reference,
+                })
+        lanes.sort(key=lambda lane: (not lane["reference"], lane["label"].casefold()))
+        return lanes, by_id
+
+    @staticmethod
+    def _select_live_timeline_lanes(
+        lanes: list[dict[str, Any]], device_id: str, device_ids: list[str] | None,
+    ) -> list[dict[str, Any]]:
+        requested = set(device_ids) if device_ids is not None else ({device_id} if device_id else None)
+        if requested is not None:
+            if requested - {lane["deviceId"] for lane in lanes}:
+                raise DashboardError("선택한 Room의 타임라인 장치를 찾을 수 없습니다.")
+            lanes = [lane for lane in lanes if lane["deviceId"] in requested
+                     or (device_ids is None and lane["reference"])]
+        if not 0 < len(lanes) <= TIMELINE_LIVE_MAX_DEVICES:
+            raise DashboardError(f"실시간 측정은 장치 1~{TIMELINE_LIVE_MAX_DEVICES}대를 선택하세요.")
+        return lanes
+
+    def presence_timeline(
+        self, job_id: str, after_ms: int | None = None, device_id: str = "", *,
+        status: bool = False, check_connection=None, recording_id: str = "", device_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        snapshot = self._report_for_export(job_id)
+        report = snapshot.report
+        lanes, by_id = self._presence_timeline_lanes(snapshot)
+        start_text = report["startDate"]
+        start = self._parse_idle_datetime(start_text + "T00:00" if len(start_text) == 10 else start_text)
+        end_text = report["endDate"]
+        end = (self._parse_idle_datetime(end_text + "T00:00") + timedelta(days=1)
+               if len(end_text) == 10 else self._parse_idle_datetime(end_text))
+        now = datetime.now(KST)
+        end = min(end, now) if not self.demo else end
+
+        data = snapshot.history
+        camera_warning = ""
+        recording = None
+        if after_ms is not None or status:
+            if self.demo:
+                raise DashboardError("데모에서는 조회기간의 타임라인을 확인할 수 있습니다.")
+            lanes = self._select_live_timeline_lanes(lanes, device_id, device_ids)
+            if recording_id:
+                scope = tuple(sorted(lane["deviceId"] for lane in lanes))
+                with self.lock:
+                    recording = self.timeline_recordings.get(recording_id)
+                    if recording and (recording.job_id, recording.device_ids) == (job_id, scope):
+                        self.timeline_recordings[recording_id] = self.timeline_recordings.pop(recording_id)
+                    else:
+                        return {"recordingError": "측정 기록을 찾을 수 없습니다. 측정을 다시 시작하세요."}
+        if status:
+            return self._presence_timeline_status(lanes, check_connection, recording)
+        if after_ms is not None:
+            if not int((now - TIMELINE_LIVE_MAX_GAP).timestamp() * 1000) <= after_ms <= int(now.timestamp() * 1000):
+                raise DashboardError("최근 15분 이내까지 리포트를 조회한 뒤 추적을 시작하세요.")
+            anchor = datetime.fromtimestamp(after_ms / 1000, KST)
+            start = max(start, anchor - timedelta(minutes=2))
+            end = now
+            limit = 500
+            data = self.fetch_device_histories(
+                [by_id[lane["deviceId"]] for lane in lanes], start, end, limit,
+                progress_cb=(lambda *_: check_connection()) if check_connection else None,
+                first_page_limit=300,
+                page_options={"max_retries": 1, "timeout": 20, "check_connection": check_connection},
+            )
+            if any(len(events) >= limit for events in data.values()):
+                raise DashboardError("실시간 구간의 이벤트가 조회 상한에 도달했습니다. 리포트를 다시 조회하세요.")
+        else:
+            external = next((lane for lane in lanes if lane["reference"] and lane["deviceId"] not in data), None)
+            if external and end > start:
+                camera_id = external["deviceId"]
+                limit = int(report.get("limitPerDevice") or DEFAULT_LIMIT)
+                try:
+                    camera = by_id[camera_id]
+                    events = self._reference_camera_history(camera, data, start, end, limit)
+                    data = {**data, camera_id: self._camera_analysis_events(camera, events, start, limit)}
+                except (DashboardError, OSError) as e:
+                    log_error("timeline external reference camera", e)
+                    camera_warning = f"{external['label']} 카메라 기록 조회 실패 · 다시 조회하세요."
+
+        captured = []
+        for lane in lanes:
+            points = set()
+            for event in data.get(lane["deviceId"], []):
+                cap = str(event.get("capability") or event.get("capabilityId") or "")
+                component = str(event.get("component") or event.get("componentId") or "main")
+                if cap != lane["source"] or component != "main":
+                    continue
+                key = event_key(event, is_camera=cap == "cameraEvent")
+                timestamp = evt_time(event)
+                if key in ("presence_present", "presence_not_present") and timestamp and start <= timestamp < end:
+                    points.add((int(timestamp.timestamp() * 1000), int(key == "presence_present")))
+                    if recording:
+                        captured.append((lane, timestamp, event))
+            lane["points"] = sorted(points)
+
+        result = {
+            "start": int(start.timestamp() * 1000), "end": int(end.timestamp() * 1000),
+            "lanes": lanes, "maxLiveDevices": TIMELINE_LIVE_MAX_DEVICES,
+            "statusPollMs": TIMELINE_STATUS_INTERVAL_SECONDS * 1000,
+            "liveFrom": int((now - TIMELINE_LIVE_MAX_GAP).timestamp() * 1000),
+            "demo": self.demo,
+            "cameraWarning": camera_warning,
+        }
+        if recording:
+            result["recordingError"] = self._append_timeline_recording(
+                recording, "history", datetime.now(KST), captured,
+            )
+        return result
+
+    def _presence_timeline_status(
+        self, lanes: list[dict[str, Any]], check_connection=None, recording: TimelineRecording | None = None,
+    ) -> dict[str, Any]:
+        key = tuple(sorted(lane["deviceId"] for lane in lanes))
+        cache = self.timeline_status_cache
+        with self.timeline_status_lock:
+            if check_connection:
+                check_connection()
+            cached = cache.get(key)
+            if cached and time.monotonic() - cached[0] < TIMELINE_STATUS_INTERVAL_SECONDS:
+                _, sampled_at, devices = cached
+            else:
+                args = ["devices", "-s", "-H", "-j"]
+                for device_id in key:
+                    args.extend(["-d", device_id])
+                devices = items(run_json(self.cli, args, 20))
+                sampled_at = int(datetime.now(KST).timestamp() * 1000)
+                cache.pop(key, None)
+                cache[key] = (time.monotonic(), sampled_at, devices)
+                if len(cache) > ROOM_REPORT_CACHE_SIZE:
+                    del cache[next(iter(cache))]
+            if cache is not self.timeline_status_cache:
+                raise DashboardError("SmartThings 연결이 변경되었습니다. 리포트를 다시 조회하세요.")
+
+        by_id = {did(device): device for device in devices}
+        result = []
+        captured = []
+        for lane in lanes:
+            device = by_id.get(lane["deviceId"], {})
+            cap = lane["source"]
+            attr = {"cameraEvent": "event", "presenceSensor": "presence", "motionSensor": "motion"}[cap]
+            main = next((item for item in device.get("components") or [] if item.get("id") == "main"), {})
+            capability = next((item for item in main.get("capabilities") or [] if item.get("id") == cap), {})
+            reading = (capability.get("status") or {}).get(attr) or {}
+            event = {"capability": cap, "attribute": attr, **reading}
+            state = event_key(event, is_camera=cap == "cameraEvent")
+            at = evt_time(event)
+            health = device.get("healthState") or {}
+            health_at = evt_time({"time": health.get("lastUpdatedDate")})
+            if recording and at and state and int(at.timestamp() * 1000) <= sampled_at:
+                captured.append((lane, at, {**event, "healthState": health}))
+            result.append({
+                "deviceId": lane["deviceId"],
+                "health": str(health.get("state") or "UNKNOWN").upper(),
+                "healthAt": int(health_at.timestamp() * 1000) if health_at else None,
+                "point": [int(at.timestamp() * 1000), int(state == "presence_present")]
+                if at and state else None,
+            })
+        response = {"at": sampled_at, "lanes": result}
+        if recording:
+            response["recordingError"] = self._append_timeline_recording(
+                recording, "status", datetime.fromtimestamp(sampled_at / 1000, KST), captured,
+            )
+        return response
 
     def raw_rows_for_device(
         self,
@@ -3588,7 +4551,7 @@ class State:
 
         payload = {
             "meta": {
-                "title": "SmartThings 센싱 리포트",
+                "title": APP_TITLE,
                 "subtitle": "오탐 / Report Count 내부 분석",
                 "generatedAt": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
                 "generatedDate": datetime.now(KST).strftime("%Y-%m-%d"),
@@ -3604,6 +4567,11 @@ class State:
                 "previousEnd": prev_end_s,
                 "comparisonRule": "직전 동일기간 비교",
                 "limitPerDevice": int(limit),
+                "archiveWarnings": [
+                    f"{period} · {report['warning']}"
+                    for period, report in (("현재 기간", current), ("직전 동일기간", previous))
+                    if report.get("warning")
+                ],
             },
             "summary": {
                 "currentTotal": int(cur_sum["total"]),
@@ -3811,6 +4779,24 @@ class State:
             )
         return tolerances
 
+    def _camera_candidates(
+        self, location_id: str, room_devices: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        local_ids = {did(device) for device in room_devices}
+        return room_devices + [
+            device for device in (self.inventory or {}).get("devices", [])
+            if device.get("locationId") == location_id and did(device) not in local_ids
+            and self._is_camera_device(device, [])
+        ]
+
+    def _room_reference_camera(
+        self, location_id: str, room_devices: list[dict[str, Any]], camera_id: str,
+    ) -> dict[str, Any] | None:
+        if not camera_id:
+            return None
+        return next((device for device in self._camera_candidates(location_id, room_devices)
+                     if did(device) == camera_id), None)
+
     def get_camera_config(self, location_id: str, room_id: str) -> dict[str, Any]:
         if not self.inventory:
             raise DashboardError("먼저 SmartThings에 연결하세요.")
@@ -3821,20 +4807,23 @@ class State:
         saved = self._camera_room_config(location_id, room_id)
 
         device_rows = []
-        for d in devices:
+        room_name = room_names[0] if room_names else ""
+        for d in self._camera_candidates(location_id, devices):
+            same_room = d.get("roomId") == room_id
             device_rows.append({
                 "deviceId": did(d),
                 "label": label(d),
-                "room": str(d.get("roomName") or (room_names[0] if room_names else "")),
+                "room": str(d.get("roomName") or (room_name if same_room else "Room 미지정")),
+                "sameRoom": same_room,
                 "type": str(d.get("type") or ""),
             })
-        device_rows.sort(key=lambda x: x["label"].lower())
+        device_rows.sort(key=lambda x: (not x["sameRoom"], x["room"].casefold(), x["label"].casefold()))
 
         return {
             "locationId": location_id,
             "locationName": location_name,
             "roomId": room_id,
-            "roomName": room_names[0] if room_names else "",
+            "roomName": room_name,
             "devices": device_rows,
             "config": {
                 "cameraDeviceId": str(saved.get("cameraDeviceId") or ""),
@@ -3864,10 +4853,11 @@ class State:
         except Exception:
             margin = 360
 
+        if room_id in ("", "__ALL__"):
+            raise DashboardError("카메라 연동은 개별 Room을 선택한 상태에서 설정하세요.")
         devices, _, _ = self._select_devices(location_id, room_id)
-        valid_ids = {did(d) for d in devices}
-        if camera_id and camera_id not in valid_ids:
-            raise DashboardError("선택한 카메라가 현재 Room의 Device가 아닙니다.")
+        if camera_id and self._room_reference_camera(location_id, devices, camera_id) is None:
+            raise DashboardError("현재 장소(Location)에서 연동할 수 있는 장치인지 확인하세요.")
 
         with self.lock:
             cfg_all = self.load_camera_map()
@@ -3900,6 +4890,36 @@ class State:
             )
         return self.get_camera_config(location_id, room_id)
 
+    def _reference_camera_history(
+        self,
+        camera: dict[str, Any],
+        history: dict[str, list[dict[str, Any]]],
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        camera_id = did(camera)
+        if camera_id in history:
+            return history[camera_id]
+
+        # An external reference does not participate in the selected Room's report totals.
+        live_start = start if self.demo else max(start, self._live_history_cutoff())
+        with self.camera_backfill_lock:
+            data = {camera_id: []}
+            if live_start < end:
+                data, _, _ = self.get_history_with_incremental_cache(
+                    camera.get("locationId") or "", camera.get("roomId") or "", [camera],
+                    live_start, end, limit,
+                )
+            if not self.demo:
+                try:
+                    data, _ = self._archive_and_merge_history(data, start, end, limit)
+                except (DashboardError, OSError) as e:
+                    if start < live_start:
+                        raise
+                    log_error("archive reference camera history", e)
+        return data.get(camera_id, [])
+
     def _camera_analysis_events(
         self,
         camera: dict[str, Any],
@@ -3931,9 +4951,21 @@ class State:
                     covered_end, older = cache.get(key, (start, []))
                 if covered_end < oldest:
                     extra = []
+                    live_start = covered_end
+                    if not self.demo:
+                        live_start = max(covered_end, self._live_history_cutoff())
+                        try:
+                            with self.raw_archive_lock:
+                                archived = self._load_raw_history({device_id}, covered_end, oldest)[device_id]
+                        except (DashboardError, OSError) as e:
+                            if covered_end < live_start:
+                                raise
+                            log_error("camera backfill Raw CSV; using recent history", e)
+                            archived = []
+                        extra.extend(event for event in archived if self._camera_event_class(event) is not None)
                     cursor = oldest
-                    while cursor > covered_end:
-                        rows = self.fetch_device_histories([camera], covered_end, cursor)[device_id]
+                    while cursor > live_start:
+                        rows = self.fetch_device_histories([camera], live_start, cursor)[device_id]
                         extra.extend(event for event in rows if self._camera_event_class(event) is not None)
                         if len(rows) < MAX_DEVICE_HISTORY:
                             break
@@ -3941,7 +4973,7 @@ class State:
                         if next_cursor >= cursor:
                             raise DashboardError("기준 카메라의 이전 기록을 끝까지 조회하지 못했습니다.")
                         cursor = next_cursor
-                    older = older + extra
+                    older = list({self._event_identity(event): event for event in (older + extra)}.values())
                     with self.lock:
                         cache[key] = (oldest, older)
                         if len(cache) > ROOM_REPORT_CACHE_SIZE:
@@ -3955,6 +4987,7 @@ class State:
         devices: list[dict[str, Any]],
         data: dict[str, list[dict[str, Any]]],
         report_start: datetime,
+        report_end: datetime,
         limit: int,
     ) -> dict[str, Any]:
         """Classify observed sensor detections using camera entry, occupancy and exit history."""
@@ -3974,14 +5007,15 @@ class State:
                 "rawEventCount": 0,
             }
 
-        camera = next((d for d in devices if did(d) == camera_id), None)
+        camera = self._room_reference_camera(location_id, devices, camera_id)
         if camera is None:
             raise DashboardError(
-                "연동된 카메라 Device가 현재 Room에 없습니다. "
+                "연동된 카메라를 현재 장소에서 찾을 수 없습니다. "
                 "[카메라 연동 설정]에서 다시 연동하거나 연동 해제하세요."
             )
 
-        camera_events = self._camera_analysis_events(camera, data.get(camera_id, []), report_start, limit)
+        events = self._reference_camera_history(camera, data, report_start, report_end, limit)
+        camera_events = self._camera_analysis_events(camera, events, report_start, limit)
         if not camera_events:
             raise DashboardError(
                 f"연동 카메라 {label(camera)}의 조회기간 History가 없습니다. "
@@ -4222,16 +5256,17 @@ class State:
         if not str(saved.get("cameraDeviceId") or ""):
             raise DashboardError("현재 Room에 기준 카메라가 설정되지 않았습니다. [카메라 연동 설정]을 먼저 실행하세요.")
         camera_id = str(saved.get("cameraDeviceId") or "")
-        camera = next((d for d in devices if did(d) == camera_id), None)
+        camera = self._room_reference_camera(location_id, devices, camera_id)
         if camera is None:
-            raise DashboardError("설정된 카메라 Device를 현재 Room에서 찾지 못했습니다. 카메라 연동을 다시 설정하세요.")
+            raise DashboardError("설정된 카메라를 현재 장소에서 찾지 못했습니다. 카메라 연동을 다시 설정하세요.")
 
         limit = max(100, min(int(limit), MAX_DEVICE_HISTORY))
         data = history if history is not None else self._analysis_history(
             location_id, room_id, devices, report_start_s, report_end_s, report_start, report_end, limit
         )
 
-        camera_events = self._camera_analysis_events(camera, data.get(camera_id, []), report_start, limit)
+        events = self._reference_camera_history(camera, data, report_start, report_end, limit)
+        camera_events = self._camera_analysis_events(camera, events, report_start, limit)
         family, camera_rows = self._camera_activity_events(
             camera_events,
             self._camera_record_mode(camera, camera_events, saved),
@@ -4316,6 +5351,7 @@ class State:
             "roomName": ctx["roomName"],
             "cameraDeviceId": ctx["cameraId"],
             "camera": ctx["cameraLabel"],
+            "cameraRoomName": str(ctx["camera"].get("roomName") or ""),
             "family": ctx["family"],
             "familyLabel": family_label,
             "count": len(rows),
@@ -4550,7 +5586,7 @@ class State:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SmartThings 센싱 리포트 - {esc(meta.get('room'))}</title>
+<title>{esc(APP_TITLE)} - {esc(meta.get('room'))}</title>
 <style>
   :root {{
     --navy:#173b70; --navy2:#24387d; --text:#1f2937; --sub:#667085;
@@ -4624,15 +5660,16 @@ class State:
 <div class="wrap">
 
 <section class="page cover">
-  <h1>SmartThings 센싱 리포트<br>오탐 / Report Count 분석</h1>
+  <h1>{esc(APP_TITLE)}<br>오탐 / Report Count 분석</h1>
   <div class="date">{esc(meta.get('generatedDate'))}<br>{esc(meta.get('location'))} / {esc(meta.get('room'))}</div>
   <div class="team">Hardware Team</div>
 </section>
 
 <section class="page">
-  <div class="topline"><h2>SmartThings 센싱 리포트 : Summary</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
+  <div class="topline"><h2>{esc(APP_TITLE)} : Summary</h2><div class="biz">Smart input device&nbsp;&nbsp;Business</div></div>
   <div class="meta">현재 {esc(meta.get('currentStart'))} ~ {esc(meta.get('currentEnd'))} &nbsp;|&nbsp;
     비교 {esc(meta.get('previousStart'))} ~ {esc(meta.get('previousEnd'))} &nbsp;|&nbsp; 기준: 직전 동일기간</div>
+  {''.join(f'<div class="section-note warnhealth">{esc(warning)}</div>' for warning in meta.get('archiveWarnings', []))}
   <div class="cards">
     <div class="card"><div class="k">현재 Total Report</div><div class="v report-total-primary">{esc(summary.get('currentTotal'))}</div><div class="small"><span class="good">Online {esc(summary.get('onlineReportCount'))}</span> · <span class="bad">Offline {esc(summary.get('offlineReportCount'))}</span>{(" · Other " + esc(summary.get('otherHealthReportCount'))) if int(summary.get('otherHealthReportCount',0) or 0) else ""}</div></div>
     <div class="card"><div class="k">직전 동일기간 Total</div><div class="v">{esc(summary.get('ratingOnlinePreviousTotal'))}</div><div class="small">ONLINE Rating 기준 · 전체 {esc(summary.get('previousTotal'))}</div></div>
@@ -4834,12 +5871,12 @@ PAGE = r'''<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SmartThings 센싱 리포트</title>
+<title>__APP_TITLE__</title>
 <style>
 :root{--bg:#f2f4f7;--panel:#fff;--text:#182230;--sub:#667085;--line:#e4e7ec;--blue:#2f6fed;--side:#e9eef6;--active:#dbe7fb;--good:#067647;--bad:#b42318}
 *{box-sizing:border-box} body{margin:0;background:var(--bg);font-family:"Segoe UI","Malgun Gothic",Arial,sans-serif;color:var(--text)}
 .top{background:#fff;border-bottom:1px solid #e6e9ef;padding:14px 22px;position:sticky;top:0;z-index:5}
-.toprow{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.report-actions{display:flex;gap:10px;align-items:center;justify-content:flex-start;flex-wrap:wrap;margin-top:10px}.brand{font-size:23px;font-weight:800;margin-right:12px;align-self:center}
+.toprow{display:flex;gap:10px;align-items:end;flex-wrap:wrap}.report-actions{display:flex;gap:10px;align-items:center;justify-content:flex-start;flex-wrap:wrap;margin-top:10px}.brand-wrap{display:flex;align-items:center;gap:8px;margin-right:12px;max-width:calc(100% - 12px);align-self:center}.brand{font-size:23px;font-weight:800}.brand-version{display:inline-flex;align-items:center;padding:4px 8px;border:1px solid #dbe7fb;border-radius:999px;background:#eff4ff;color:#175cd3;font-size:11px;font-weight:700;line-height:1;white-space:nowrap}
 .field{min-width:160px}.field.wide{min-width:260px}.field label{font-size:11px;color:var(--sub);display:block;margin-bottom:4px}
 select,input{width:100%;padding:8px 10px;border:1px solid #d0d5dd;border-radius:8px;background:#fff}
 button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:pointer;text-decoration:none}
@@ -4913,6 +5950,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .health-badge.unhealthy{background:#fef0c7;color:#b54708;border:1px solid #fedf89}
 .health-badge.online{background:#d1fadf;color:#067647;border:1px solid #a6f4c5}
 .health-badge.unknown{background:#f2f4f7;color:#667085;border:1px solid #e4e7ec}
+.limit-usage{margin-left:5px;font-weight:400;color:#475467}
 .device-top{display:flex;justify-content:space-between;gap:8px}.device-name{font-weight:800;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.total{font-size:12px;background:#f2f4f7;padding:4px 7px;border-radius:99px;color:#475467}.device-room{font-size:11px;color:#98a2b3;margin-top:3px}
 .metrics{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:14px}.metric{background:#f8fafc;border-radius:9px;padding:8px}.metric .k{font-size:10px;color:#667085}.metric .v{font-size:16px;font-weight:750;margin-top:2px}.presence{margin-top:9px;font-size:11px;color:#667085}
 .tablebox{margin-top:18px;background:#fff;border:1px solid #e4e7ec;border-radius:13px;overflow:auto}
@@ -4945,6 +5983,9 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .idle-controls,.idle-fields,.idle-actions,.idle-views{display:flex;gap:10px;align-items:end;flex-wrap:wrap}
 .idle-controls,.idle-views{padding:13px 14px;border-bottom:1px solid #eaecf0}
 .idle-fields input[type=datetime-local]{min-width:198px}
+.idle-check{display:flex;align-items:center;gap:6px;min-height:40px;padding:0 6px;font-size:13px;font-weight:600;color:#344054;white-space:nowrap}
+.idle-check input{width:auto;margin:0}
+.idle-camera-note{padding:9px 14px;font-size:12px;color:#b54708;background:#fffaeb;border-bottom:1px solid #eaecf0}
 .idle-actions{gap:8px}
 .idle-note{font-size:12px;color:#475467;padding:9px 14px;background:#f9fafb;border-bottom:1px solid #eaecf0}
 .idle-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;padding:12px 14px}
@@ -4961,6 +6002,34 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .idle-detail{padding:0 14px 14px}
 .idle-detail summary{cursor:pointer;font-weight:800;padding:9px 0;color:#344054}
 .idle-event-table{border:1px solid #eaecf0;border-radius:9px;overflow:auto;max-height:340px}
+.idle-trend-controls{display:flex;align-items:end;gap:8px;flex-wrap:wrap;margin:2px 0 12px}
+.idle-trend-controls .field{min-width:145px}
+.idle-trend-controls select{padding:6px 8px}
+.idle-trend-legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 8px;font-size:11px;color:#475467}
+.idle-trend-legend span{display:inline-flex;align-items:center;gap:5px}
+.idle-trend-swatch{width:10px;height:10px;border-radius:2px}
+.idle-trend-chart-scroll{overflow:auto;border:1px solid #eaecf0;border-radius:9px;padding:8px}
+.idle-trend-chart{display:grid;grid-template-columns:repeat(24,minmax(25px,1fr));gap:3px;min-width:720px}
+.idle-hour-bar{display:grid;grid-template-rows:17px 106px 18px;justify-items:center;align-items:end;gap:2px;padding:3px 1px;background:transparent;color:#475467;border:1px solid transparent;border-radius:6px}
+.idle-hour-bar:hover,.idle-hour-bar[aria-pressed=true]{background:#eff6ff;border-color:#84adff}
+.idle-hour-count,.idle-hour-label{font-size:10px;line-height:14px;font-variant-numeric:tabular-nums}
+.idle-hour-track{display:flex;align-items:flex-end;justify-content:center;width:100%;height:100%;border-bottom:1px solid #d0d5dd}
+.idle-hour-axis-label{min-width:720px;padding-top:4px;text-align:center;font-size:11px;color:#667085}
+.idle-hour-stack{display:flex;flex-direction:column-reverse;width:min(16px,75%);min-height:0;border-radius:3px 3px 0 0;overflow:hidden}
+.idle-hour-stack span{min-height:2px}
+.idle-hour-auto{background:#2e90fa}
+.idle-hour-confirmed{background:#12b76a}
+.idle-hour-excluded{background:#98a2b3}
+.idle-trend-meta{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 0;font-size:12px;color:#475467}
+.idle-trend-summary{border:1px solid #eaecf0;border-radius:9px;overflow:auto;max-height:240px}
+.idle-trend-summary table{min-width:720px}
+.idle-trend-summary td:nth-child(2),.idle-trend-summary td:nth-child(3),.idle-trend-summary td:nth-child(4){font-variant-numeric:tabular-nums}
+.idle-trend-cases{border:1px solid #eaecf0;border-radius:9px;overflow:auto;max-height:340px}
+.idle-trend-cases table{min-width:850px}
+.idle-trend-status{font-weight:700}
+.idle-trend-status.auto{color:#175cd3}
+.idle-trend-status.confirmed{color:#067647}
+.idle-trend-status.excluded{color:#667085}
 .idle-section-title{font-size:12px;font-weight:800;color:#344054;padding:10px 14px 6px}
 .idle-day-link{color:#175cd3;background:none;padding:0;text-decoration:underline;text-underline-offset:2px;font-weight:700}
 .idle-previous-note{color:#475467;font-size:12px;padding:0 14px 8px}
@@ -4973,6 +6042,12 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .idle-explanation-dialog ol>li+li{border-top:1px solid #eaecf0;margin-top:8px;padding-top:8px}
 .idle-explanation-detection{font-weight:700}
 .idle-explanation-evidence{margin:6px 0 0;padding-left:18px;font-size:13px;color:#475467}
+.idle-review-fields{display:grid;grid-template-columns:minmax(120px,1fr) minmax(0,2fr);gap:8px 12px;margin-top:10px}
+.idle-review-fields label{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:12px;font-weight:700;color:#344054}
+.idle-review-fields input,.idle-review-fields textarea{width:100%;font:inherit;font-weight:400}
+.idle-review-fields input{padding:8px 10px}
+.idle-review-fields textarea{padding:8px 10px;border:1px solid #d0d5dd;border-radius:8px;resize:vertical}
+@media(max-width:480px){.idle-review-fields{grid-template-columns:minmax(0,1fr)}}
 .idle-review-actions{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin-top:8px}
 .idle-review-actions button{font-size:12px;padding:5px 9px}
 .idle-review-state{font-size:12px;font-weight:700;color:#344054}
@@ -4992,6 +6067,30 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .fluct-card{border:1px solid #e4e7ec;border-radius:12px;padding:12px;min-width:0}
 .fluct-card h3{font-size:14px;margin:0 0 3px}
 .fluct-meta{font-size:11px;color:#667085;margin-bottom:8px}
+.timeline-content{padding:12px 14px}
+#presenceTimeline{overflow:visible}
+#presenceTimeline [hidden]{display:none}
+.timeline-picker summary{min-width:150px;font-size:13px;cursor:pointer}
+.timeline-picker summary[aria-disabled=true]{cursor:default;opacity:.55}
+.timeline-picker[open] .multi-filter-menu{display:block;left:0;right:auto;min-width:min(240px,calc(100vw - 64px))}
+.timeline-picker fieldset{border:0;padding:0;margin:0;min-width:0}
+.timeline-picker label{overflow-wrap:anywhere}
+.timeline-picker fieldset:disabled label{cursor:default;opacity:.65}
+.timeline-picker label.timeline-select-all{font-weight:700;border-bottom:1px solid #eaecf0;margin-bottom:4px}
+.timeline-key{display:flex;align-items:center;flex-wrap:wrap;gap:4px 18px;color:#475467;font-size:12px;margin-bottom:8px}
+.timeline-key span::before{content:"";display:inline-block;width:12px;height:8px;margin-right:5px;border-radius:2px;background:#2563eb}
+.timeline-key .timeline-round-key::before{background:#e2e8f0}
+.timeline-key .timeline-open-key::before{background:#93b5f3;border-right:2px dashed #1849a9}
+.timeline-key .timeline-delay-key::before{background:#fee2e2;border:1px solid #b42318;vertical-align:middle}
+.timeline-delay-control{display:flex;align-items:center;gap:6px;color:#344054;font-size:13px;white-space:nowrap}
+.timeline-delay-control select{min-width:72px}
+.timeline-scroll{max-height:500px;overflow:auto;border:1px solid #e4e7ec;border-radius:9px}
+.timeline-canvas{display:block;width:100%;min-width:340px;cursor:crosshair;touch-action:pan-y}
+.timeline-canvas.can-pan{cursor:grab}
+.timeline-canvas.is-panning{cursor:grabbing}
+.timeline-detail{margin:8px 0 0;color:#344054;font-size:12px;min-height:2.6em;overflow-wrap:anywhere}
+.timeline-status{font-size:12px;color:#475467;margin:0}
+.timeline-status[data-error=true]{color:#b42318}
 .chart-wrap{position:relative;min-height:332px}
 .fluct-svg{display:block;width:100%;height:332px;cursor:crosshair}
 .chart-wrap.can-pan .fluct-svg{cursor:grab;touch-action:pan-y;user-select:none}
@@ -5001,7 +6100,11 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .chart-grid{stroke:#cbd5e1;stroke-width:1}
 .chart-grid-minor{stroke:#e2e8f0;stroke-width:1;stroke-dasharray:2 3}
 .chart-line{fill:none;stroke-width:2.25;stroke-linejoin:round;stroke-linecap:round}
-.chart-state-line{stroke-width:3;stroke-opacity:.8}
+.chart-state-line{stroke-width:3;stroke-opacity:.55}
+.chart-state-line-zoomed{stroke-width:4;stroke-opacity:.9}
+.chart-state-absence{stroke-dasharray:5 3}
+.chart-state-transition{stroke-width:2.5;stroke-opacity:.75}
+.chart-state-transition-zoomed{stroke-width:3.5;stroke-opacity:.95}
 .chart-dot{stroke:#fff;stroke-width:1.5}
 .chart-overlap{fill:none;stroke:#334155;stroke-width:1.25}
 .chart-tooltip{position:absolute;z-index:8;pointer-events:none;max-width:min(295px,100%);padding:8px 10px;border:1px solid #334155;border-radius:8px;background:#0f172a;color:#fff;font-size:12px;line-height:1.4;box-shadow:0 4px 14px #0003;overflow-wrap:anywhere}
@@ -5022,12 +6125,12 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 </head><body>
 <div class="top">
  <div class="toprow">
-  <div class="brand">SmartThings 센싱 리포트</div>
+  <div class="brand-wrap"><div class="brand">__APP_TITLE__</div><span class="brand-version" id="appVersionBadge">V__APP_VERSION__</span></div>
 <div class="field wide"><label>장소 (개인/공유)</label><select id="location" disabled onchange="locationChanged(true)"><option>연결 후 선택</option></select></div>
   <div class="field"><label>시작 일시</label><input id="start" type="datetime-local" step="60"></div>
   <div class="field end-datetime-field"><label>종료 일시</label><input id="end" type="datetime-local" step="60">
     <div class="test-period-inline"><span id="testPeriodText">테스트기간 -</span></div></div>
-  <div class="field" style="min-width:120px"><label>Device 상한</label><input id="limit" type="number" min="100" max="5000" step="100" value="1000"></div>
+  <div class="field" style="min-width:120px"><label for="limit">Device 상한 <span id="limitUsage" class="limit-usage" aria-live="polite">사용량 -</span></label><input id="limit" type="number" min="100" max="5000" step="100" value="2000"></div>
   <button id="connect" class="ghost" onclick="connect()">연결 / 로그인</button>
   <button id="autoLogin" class="ghost" onclick="autoLoginConnect()">자동로그인</button>
   <button id="logoutBtn" class="ghost" onclick="logoutSmartThings()">로그아웃 / 계정전환</button>
@@ -5042,7 +6145,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
   <a class="btn ghost" href="/api/export.csv" data-export="/api/export.csv">Report CSV</a>
  </div>
  <div id="status" class="statusbar"></div>
- <div class="login-help" style="font-size:11px !important;line-height:1.25 !important;">※ Device 상한 기본 1000 / 최대 5000. 브라우저 새로고침(Ctrl+R) 시 완료된 리포트가 캐시에 있으면 먼저 표시하고, 종료 일시가 늘어난 구간을 이어서 조회합니다.</div>
+ <div class="login-help" style="font-size:11px !important;line-height:1.25 !important;">※ Device 상한 기본 2000 / 최대 5000. 사용량은 테스트기간 리포트에서 가장 많이 조회된 Device의 이벤트 건수를 기준으로 표시합니다. 브라우저 새로고침(Ctrl+R) 시 완료된 리포트가 캐시에 있으면 먼저 표시하고, 종료 일시가 늘어난 구간을 이어서 조회합니다.</div>
 </div>
 <div class="shell">
  <aside class="sidebar"><div class="side-title">ROOM</div><div id="roomList"></div></aside>
@@ -5116,6 +6219,10 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
           <label id="idleDailyEndLabel" for="idleDailyEnd">매일 무인 종료</label>
           <input id="idleDailyEnd" type="time" value="07:00" step="60">
         </div>
+        <div id="idleSpecialDayOptions" class="idle-fields" role="group" aria-label="주말·공휴일 무인시간 추가 옵션">
+          <label class="idle-check"><input id="idleApplyWeekends" type="checkbox"> 주말 24시간 무인 처리</label>
+          <label class="idle-check"><input id="idleApplyHolidays" type="checkbox"> 공휴일 24시간 무인 처리</label>
+        </div>
       </div>
       <div id="idleManualFields" class="idle-fields" hidden>
         <div class="field">
@@ -5133,6 +6240,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
         <button type="button" class="ghost" onclick="openCameraConfig()">카메라 연동 설정</button>
       </div>
     </div>
+    <div id="idleCameraSpecialNotice" class="idle-camera-note" role="status" hidden></div>
     <div id="idleHint" class="idle-note" role="status">상단에서 리포트를 조회한 뒤 오탐 분석을 실행하세요.</div>
 
     <div id="idleResults" hidden>
@@ -5203,6 +6311,56 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
           </div>
         </details>
       </div>
+      <div id="idleTrendSection" class="idle-detail" hidden>
+        <details id="idleTrendBox">
+          <summary>오탐 추이 데이터 <span id="idleTrendTotal" class="pill">오탐 0건</span></summary>
+          <div class="idle-trend-controls">
+            <div class="field">
+              <label for="idleTrendDevice">기기</label>
+              <select id="idleTrendDevice" onchange="renderIdleTrend()"><option value="">전체 기기</option></select>
+            </div>
+            <div class="field">
+              <label for="idleTrendStatus">판정</label>
+              <select id="idleTrendStatus" onchange="renderIdleTrend()">
+                <option value="all">오탐 전체</option>
+                <option value="auto">자동 오탐</option>
+                <option value="confirmed">오탐 확정</option>
+                <option value="excluded">오탐 제외</option>
+              </select>
+            </div>
+          </div>
+          <div class="idle-section-title">시간대별 발생 건수 · 막대를 누르면 해당 시간 사례만 표시</div>
+          <div class="idle-trend-legend" aria-label="시간대별 판정 범례">
+            <span><i class="idle-trend-swatch idle-hour-auto"></i>자동 오탐</span>
+            <span><i class="idle-trend-swatch idle-hour-confirmed"></i>오탐 확정</span>
+            <span><i class="idle-trend-swatch idle-hour-excluded"></i>오탐 제외</span>
+          </div>
+          <div class="idle-trend-chart-scroll">
+            <div id="idleTrendHours" class="idle-trend-chart" role="group" aria-label="시간대별 오탐 발생 차트"></div>
+            <div class="idle-hour-axis-label">시간 (HR)</div>
+          </div>
+          <div id="idleTrendSummaryTitle" class="idle-section-title">디바이스별 기준 · Day는 오탐 발생일 해당 디바이스의 하루 전체 재실 감지 · 기간 누적은 해당 디바이스의 테스트기간 전체 재실 감지</div>
+          <div class="idle-trend-summary">
+            <table>
+              <thead><tr><th>시간대</th><th>오탐 건수<br><small>Day(해당 시간대) / 기간 누적</small></th><th>전체 재실 감지<br><small>Day 전체 / 기간 전체</small></th><th>오탐률<br><small>Day / 기간 누적</small></th><th>디바이스</th></tr></thead>
+              <tbody id="idleTrendSummaryRows"></tbody>
+            </table>
+          </div>
+          <div class="idle-trend-meta">
+            <span id="idleTrendCaseCount" role="status">발생 사례 0건</span>
+            <div class="idle-actions">
+              <button type="button" class="ghost" onclick="selectIdleTrendHour('')">전체 시간 보기</button>
+              <button type="button" class="ghost" onclick="exportIdleTrendCsv()">CSV 저장</button>
+            </div>
+          </div>
+          <div class="idle-trend-cases">
+            <table>
+              <thead><tr><th>발생 시각</th><th>Device</th><th>Capability</th><th>Attribute</th><th>Value</th><th>판정</th><th>판정 근거</th></tr></thead>
+              <tbody id="idleTrendRows"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
     </div>
   </section>
 
@@ -5229,7 +6387,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
       </div>
       <div class="fluct-meta chart-zoom-help">
         <span>그래프 위에서 휠 ↑ 확대 · 휠 ↓ 축소 · 확대 후 좌우로 드래그</span>
-        <span>재실·퇴실은 감지 시각을 점으로, 확대 시 전환이 확인된 구간을 선으로 표시합니다.</span>
+        <span>점은 Raw History 이벤트, 가로선은 상태 유지, 세로선은 재실↔퇴실 전환, 점선은 퇴실 상태입니다.</span>
         <span id="chartZoomRange" class="chart-zoom-range" hidden></span>
       </div>
     </div>
@@ -5248,6 +6406,51 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
       </section>
     </div>
   </div>
+
+  <section class="fluct-box" id="presenceTimeline" aria-labelledby="timelineTitle">
+    <div class="fluct-head">
+      <div>
+        <div class="fluct-title" id="timelineTitle">재실 타임라인</div>
+        <p class="timeline-status" id="timelineStatus" role="status">리포트 조회 후 표시됩니다.</p>
+      </div>
+      <div class="fluct-tools">
+        <details class="multi-filter timeline-picker" id="timelineDevicePicker">
+          <summary class="multi-filter-btn" id="timelineDeviceSummary" aria-label="타임라인 장치 선택" aria-disabled="true">장치 선택</summary>
+          <div class="multi-filter-menu">
+            <fieldset id="timelineDeviceOptions" aria-label="표시 및 측정할 장치" disabled>
+              <label class="timeline-select-all"><input type="checkbox" id="timelineDeviceAll"> 전체 선택</label>
+              <div id="timelineDeviceList"></div>
+            </fieldset>
+          </div>
+        </details>
+        <select id="timelineRange" aria-label="타임라인 표시 범위" disabled>
+          <option value="0">전체 구간</option>
+          <option value="5">최근 5분</option>
+          <option value="15">최근 15분</option>
+          <option value="60">최근 1시간</option>
+        </select>
+        <label class="timeline-delay-control">빨간 박스 기준
+          <select id="timelineDelayThreshold"><option value="50">50초</option></select>
+        </label>
+        <button id="timelineReset" type="button" class="ghost" disabled>확대 해제</button>
+        <button id="timelineLive" type="button" disabled>측정 시작</button>
+        <button id="timelineLiveStop" type="button" class="ghost" disabled>측정 중지</button>
+      </div>
+    </div>
+    <div class="timeline-content" id="timelineContent" hidden>
+      <div class="timeline-key">
+        <span>재실 감지 구간</span><span class="timeline-round-key">감지 회차</span><span class="timeline-open-key">해제 미확인</span>
+        <span class="timeline-delay-key" id="timelineDelayKey">카메라 퇴실 후 재실 유지 50초 이상</span>
+        <div id="timelineDelayHint" hidden></div>
+        <div>휠로 확대·축소 · 확대 후 좌우 드래그로 이동 · Shift+드래그로 구간 확대</div>
+      </div>
+      <p class="fluct-empty" id="timelineEmpty" hidden>표시할 장치를 선택하세요.</p>
+      <div class="timeline-scroll" id="timelineScroll">
+        <canvas id="timelineCanvas" class="timeline-canvas" tabindex="0" aria-label="장치별 재실 타임라인. 방향키로 구간을 탐색할 수 있습니다."></canvas>
+      </div>
+      <p class="timeline-detail" id="timelineDetail" aria-live="polite"></p>
+    </div>
+  </section>
 
   <div class="tablebox raw-tablebox">
     <div class="table-title" style="display:flex;justify-content:space-between;gap:10px;align-items:center">
@@ -5420,14 +6623,16 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 
 <script>
 const $=id=>document.getElementById(id);let inventory=null, selectedRoomId="", rawData=[], rawRequestSeq=0, reportUiSeq=0, autoReportTimer=null;
+const DEFAULT_DEVICE_LIMIT=2000;
 const DASHBOARD_VIEW_KEY="smartthings_sensor_dashboard_view_v166";
+const DEVICE_LIMIT_DEFAULT_MIGRATION_KEY="smartthings_sensor_dashboard_limit_default_v2000";
 
 function saveDashboardView(){
   try{
     const start=$("start")?.value||"";
     const limit=$("limit")?.value||"";
     const matchingReport=idleReportIsSelected()&&lastReportResult.startDate===start&&
-      lastReportResult.limitPerDevice===Number(limit||1000);
+      lastReportResult.limitPerDevice===Number(limit||DEFAULT_DEVICE_LIMIT);
     const state={
       locationId:$("location")?.value||"",
       roomId:selectedRoomId||"",
@@ -5442,6 +6647,8 @@ function saveDashboardView(){
       idleRangeEnd:$("idleRangeEnd").value,
       idleDailyStart:$("idleDailyStart").value,
       idleDailyEnd:$("idleDailyEnd").value,
+      idleApplyWeekends:$("idleApplyWeekends").checked,
+      idleApplyHolidays:$("idleApplyHolidays").checked,
       idleView
     };
     localStorage.setItem(DASHBOARD_VIEW_KEY,JSON.stringify(state));
@@ -5451,7 +6658,17 @@ function saveDashboardView(){
 function loadDashboardView(){
   try{
     const raw=localStorage.getItem(DASHBOARD_VIEW_KEY);
-    return raw?JSON.parse(raw):null;
+    const saved=raw?JSON.parse(raw):null;
+    if(saved&&!localStorage.getItem(DEVICE_LIMIT_DEFAULT_MIGRATION_KEY)){
+      try{
+        if(Number(saved.limit)===1000){
+          saved.limit=String(DEFAULT_DEVICE_LIMIT);
+          localStorage.setItem(DASHBOARD_VIEW_KEY,JSON.stringify(saved));
+        }
+        localStorage.setItem(DEVICE_LIMIT_DEFAULT_MIGRATION_KEY,"1");
+      }catch(e){console.warn("기본 Device 상한 설정을 저장하지 못했습니다.",e);}
+    }
+    return saved;
   }catch(e){
     return null;
   }
@@ -5497,14 +6714,27 @@ function setRange(back){
   $("start").value=localDT(s);
   $("end").value=localDT(e);
   updateTestPeriod();
+  updateDeviceLimitUsage(null);
 }
 setRange(0);
 function msg(t,type="info"){$("message").innerHTML=t?`<div class="msg ${type}">${esc(t)}</div>`:""}function busy(x){$("connect").disabled=x;$("autoLogin").disabled=x;$("logoutBtn").disabled=x;$("run").disabled=x}
-async function getJSON(url){let r;try{r=await fetch(url,{cache:"no-store"})}catch(e){throw new Error("Python 서버 연결이 끊겼습니다.")}let j={};try{j=await r.json()}catch(e){throw new Error("서버 응답 해석 실패")}if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);return j}
+async function getJSON(url,signal){let r;try{r=await fetch(url,{cache:"no-store",signal})}catch(e){throw new Error("Python 서버 연결이 끊겼습니다.")}let j={};try{j=await r.json()}catch(e){throw new Error("서버 응답 해석 실패")}if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);return j}
 async function status(){
   try{
     const s=await getJSON("/api/status");
-    $("status").innerHTML=`<span id="serverPill" class="pill good">서버 연결</span><span class="pill good">CLI 정상</span><span class="pill">앱 V${esc(s.appVersion)}</span><span class="pill">CLI ${esc(s.cliVersion||"-")}</span><span class="pill">${esc(s.cliPath||"-")}</span><span class="pill">${s.inventoryLoaded?"장소/장치 로드됨":"목록 미로드"}</span>`;
+    const pendingDates=Array.isArray(s.rawCsvPendingSyncDates)?s.rawCsvPendingSyncDates:[];
+    const rawCsvLabel=s.rawCsvLastStorage==="fallback"
+      ? `Raw CSV 로컬 임시 저장 · NAS 동기화 대기 ${pendingDates.length}일`
+      : s.rawCsvLastStorage==="network"
+        ? "Raw CSV 네트워크 저장"
+        : s.rawCsvNetworkConfigured
+          ? "Raw CSV 네트워크 경로 설정"
+          : "Raw CSV 로컬 저장 · 경로 설정 필요";
+    const rawCsvTitle=s.rawCsvLastStorage==="fallback"
+      ? `${s.rawCsvFallbackPath}\nNAS 동기화 대기 날짜: ${pendingDates.join(", ")}`
+      : s.rawCsvNetworkConfigured?s.rawCsvPath:s.rawCsvConfigPath;
+    const rawCsvPill=s.demo?"":`<span class="pill" title="${esc(rawCsvTitle)}">${rawCsvLabel}</span>`;
+    $("status").innerHTML=`<span id="serverPill" class="pill good">서버 연결</span><span class="pill good">CLI 정상</span><span class="pill">앱 V${esc(s.appVersion)}</span><span class="pill">CLI ${esc(s.cliVersion||"-")}</span><span class="pill">${esc(s.cliPath||"-")}</span><span class="pill">${s.inventoryLoaded?"장소/장치 로드됨":"목록 미로드"}</span>${rawCsvPill}`;
   }catch(e){
     const old=$("status").innerHTML;
     if(old){
@@ -5554,16 +6784,26 @@ function locationChanged(autoReport=false){
     $("pageTitle").textContent="Room 없음";
     $("pageSub").textContent="선택한 장소에 Room이 없습니다.";
   }
-  if(!idleReportIsSelected())resetIdleAnalysisForReport(null);
+  updateDeviceLimitUsage(lastReportResult);
+  void refreshIdleSpecialDayCameraState();
+  if(!idleReportIsSelected()){
+    resetIdleAnalysisForReport(null);
+    void loadPresenceTimeline(null);
+  }
 }
 
 function selectRoom(id,btn,name,autoReport=true){
   selectedRoomId=id;
-  if(!idleReportIsSelected())resetIdleAnalysisForReport(null);
+  void refreshIdleSpecialDayCameraState();
+  if(!idleReportIsSelected()){
+    resetIdleAnalysisForReport(null);
+    void loadPresenceTimeline(null);
+  }
   document.querySelectorAll(".room-btn").forEach(x=>x.classList.remove("active"));
   btn.classList.add("active");
   $("pageTitle").textContent=name;
   $("pageSub").textContent=$("location").selectedOptions[0].text+" · 센서 리포트";
+  updateDeviceLimitUsage(lastReportResult);
 
   if(autoReport){
     saveDashboardView();
@@ -5637,6 +6877,7 @@ async function logoutSmartThings(){
     updateChartZoomControls(null);
     ++chartRequestSeq;
     resetIdleAnalysisForReport(null);
+    void loadPresenceTimeline(null);
 
     const loc=$("location");
     loc.innerHTML='<option value="">Samsung Account 로그인 중...</option>';
@@ -5700,6 +6941,25 @@ function setRawTypes(types){document.querySelectorAll(".raw-type").forEach(x=>x.
 
 
 let lastReportResult=null;
+function updateDeviceLimitUsage(report=lastReportResult){
+  const output=$("limitUsage");
+  if(!output)return;
+  const limit=Number($("limit").value||DEFAULT_DEVICE_LIMIT);
+  const isCurrent=report&&report.selectedLocationId===$("location").value&&
+    report.selectedRoomId===selectedRoomId&&report.startDate===$("start").value&&
+    report.endDate===$("end").value&&Number(report.limitPerDevice)===limit;
+  if(!isCurrent){
+    output.textContent="사용량 -";
+    output.title="리포트를 조회하면 사용량이 표시됩니다.";
+    return;
+  }
+  const maxEvents=(report.devices||[]).reduce((max,device)=>{
+    const count=Number(device.eventFetched??device.counts?.total)||0;
+    return Math.max(max,count);
+  },0);
+  output.textContent=`사용량 ${((maxEvents/limit)*100).toFixed(1)}%`;
+  output.title=`최다 사용 Device 조회 이벤트 ${maxEvents.toLocaleString()}건 / 상한 ${limit.toLocaleString()}건`;
+}
 let chartRequestSeq=0;
 let fluctuationData=null;
 const chartColors=["#1d4ed8","#b91c1c","#047857","#6d28d9","#b45309","#0e7490","#be123c","#4338ca","#4d7c0f","#9e268b","#0f766e","#c2410c"];
@@ -5757,7 +7017,629 @@ function formatChartTooltipTime(t){
   return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
 }
 
-function chartTimeAxis(first,last,plotWidth,exactBounds){
+let timeline=null,timelineLoad=0,timelineRun=0,timelineTimer=0,timelineHistoryTimer=0;
+let timelineZoom=null,timelineGeometry=null,timelineDrag=null,timelineSelected=null;
+let timelineAbort=null,timelineDrawFrame=0;
+const timelineHistoryDelay=60000;
+const timelineLiveEventLimit=5000;
+const TIMELINE_DELAY_THRESHOLD_KEY="stTimelineDelayThresholdSeconds";
+const timelineTime=t=>formatChartTooltipTime(t);
+
+function timelineLanes(){
+  return (timeline?.lanes||[]).filter(lane=>timeline.selectedIds.has(lane.deviceId));
+}
+
+function timelineMessage(message,error=false){
+  $("timelineStatus").textContent=message;
+  $("timelineStatus").dataset.error=String(error);
+}
+
+function timelineControls(){
+  const lanes=timelineLanes();
+  const liveAllowed=timeline&&!timeline.demo&&!timeline.limitReached&&
+    lanes.every(lane=>lane.checkedUntil>=Math.max(timeline.liveFrom,timeline.end-900000));
+  const running=Boolean(timelineAbort);
+  const total=timeline?.lanes.length||0;
+  const summary=$("timelineDeviceSummary");
+  summary.textContent=total&&lanes.length===total?"전체 장치":lanes.length?`장치 ${lanes.length}대 선택`:"장치 선택";
+  summary.setAttribute("aria-label",`타임라인 장치 선택 · ${lanes.length}/${total}대 선택`);
+  summary.setAttribute("aria-disabled",String(!total));
+  summary.title=running?"측정 중지를 누른 뒤 장치 선택을 변경할 수 있습니다.":"";
+  $("timelineDeviceOptions").disabled=!total||running;
+  $("timelineDeviceAll").checked=total>0&&lanes.length===total;
+  $("timelineDeviceAll").indeterminate=lanes.length>0&&lanes.length<total;
+  $("timelineRange").disabled=!lanes.length;
+  $("timelineReset").disabled=!timelineZoom;
+  $("timelineLive").disabled=running||!liveAllowed||!lanes.length||lanes.length>timeline?.maxLiveDevices;
+  $("timelineLiveStop").disabled=!running;
+  $("timelineLive").title=!timeline||timeline.demo?"":!liveAllowed
+    ?"최근 15분 이내까지 리포트를 조회하세요."
+    :lanes.length>timeline.maxLiveDevices?`측정할 장치를 ${timeline.maxLiveDevices}대 이하로 선택하세요.`:"";
+}
+
+function timelineStop(){
+  ++timelineRun;
+  clearTimeout(timelineTimer);
+  clearTimeout(timelineHistoryTimer);
+  timelineAbort?.abort();
+  timelineAbort=null;
+  if(timeline)timeline.starting=false;
+}
+
+async function loadPresenceTimeline(report){
+  const seq=++timelineLoad;
+  timelineStop();
+  timeline=null;
+  timelineZoom=timelineGeometry=timelineDrag=timelineSelected=null;
+  $("timelineContent").hidden=true;
+  $("timelineDevicePicker").open=false;
+  $("timelineDeviceList").replaceChildren();
+  $("timelineRange").value="0";
+  timelineControls();
+  if(!report?.jobId){
+    timelineMessage("리포트 조회 후 표시됩니다.");
+    return;
+  }
+  timelineMessage("리포트의 재실 이벤트를 불러오는 중입니다.");
+  try{
+    const result=await getJSON("/api/presence-timeline?"+new URLSearchParams({jobId:report.jobId}));
+    if(seq!==timelineLoad)return;
+    timeline={...result,jobId:report.jobId,selectedIds:new Set(result.lanes.map(lane=>lane.deviceId)),liveError:"",historyError:""};
+    for(const [index,lane] of timeline.lanes.entries()){
+      lane.color=chartColors[index%chartColors.length];
+      lane.history=new Map();
+      lane.statusPoints=new Map();
+      lane.checkedUntil=timeline.end;
+      lane.sampleAt=timeline.end;
+      timelineAddPoints(lane.history,lane.points);
+      lane.initialEvents=lane.history.size;
+      delete lane.points;
+    }
+    $("timelineDeviceList").innerHTML=timeline.lanes.map(lane=>`<label><input type="checkbox" value="${esc(lane.deviceId)}" checked> ${esc(lane.label)}${lane.otherRoom?` · ${esc(lane.room||"Room 미지정")}`:""}</label>`).join("");
+    if(!timeline.lanes.length||timeline.end<=timeline.start){
+      timelineMessage("조회기간에 표시할 재실 이벤트 또는 장치가 없습니다.");
+      return;
+    }
+    $("timelineContent").hidden=false;
+    $("timelineDetail").textContent="막대를 선택하면 재실 시작, 해제, 유지시간을 확인할 수 있습니다.";
+    timelineStatusText();
+    drawPresenceTimeline();
+  }catch(error){
+    if(seq===timelineLoad)timelineMessage(error.message,true);
+  }
+}
+
+function timelineAddPoints(target,points){
+  for(const [at,present] of points){
+    target.set(at,(target.get(at)||0)|(present?2:1));
+  }
+}
+
+function timelineStatusText(){
+  if(!timeline)return;
+  timelineControls();
+  const running=Boolean(timelineAbort);
+  const limits=timelineLanes().some(lane=>lane.truncated)?" · 일부 장치는 리포트 조회 상한 도달":"";
+  const error=[timeline.archiveError,timeline.liveError,timeline.historyError,timeline.cameraWarning].filter(Boolean).join(" · ");
+  const live=timeline.starting?"네트워크 CSV 준비 중":running?`측정 중 · 상태 ${timeline.statusPollMs/1000}초 간격, 이력 1분 간격`:timeline.hasTracked?"측정 중지 · 마지막 수신 기록":"리포트 조회 범위";
+  const recording=timeline.recordingName?` · CSV ${timeline.recordingName}`:"";
+  timelineMessage(`${live} · ${timelineTime(timeline.start)} ~ ${timelineTime(timeline.end)} KST${limits}${recording}${error?" · "+error:""}`,Boolean(error));
+}
+
+function timelineIntervals(lane){
+  if(lane.intervals)return lane.intervals;
+  const points=new Map(lane.statusPoints);
+  for(const [at,value] of lane.history)points.set(at,value);
+  const intervals=[],vacancies=[];
+  let active=null;
+  const close=(end,closed,provisional)=>{
+    if(!active||active.start>=end)return;
+    const target=active.state===2?intervals:lane.reference?vacancies:null;
+    target?.push({start:active.start,end,closed,provisional:active.provisional||provisional});
+  };
+  for(const [at,state] of [...points].sort((a,b)=>a[0]-b[0])){
+    if(at>=lane.sampleAt)break;
+    if(active?.state===state)continue;
+    const known=state===1||state===2,provisional=!lane.history.has(at);
+    close(at,known,provisional);
+    active=known?{start:at,state,provisional}:null;
+  }
+  const openEnd=lane.health==="OFFLINE"?Math.min(lane.sampleAt,lane.offlineSince??lane.sampleAt):lane.sampleAt;
+  close(openEnd,false,false);
+  lane.vacancies=vacancies;
+  return lane.intervals=intervals;
+}
+
+function timelineDelayRanges(lane,camera){
+  const vacancies=camera?.vacancies;
+  if(!vacancies?.length||lane.source!=="presenceSensor")return [];
+  const thresholdMs=Number($("timelineDelayThreshold").value)*1000;
+  const cached=lane.delayCache;
+  if(cached?.thresholdMs===thresholdMs&&cached.intervals===lane.intervals&&cached.vacancies===vacancies)return cached.ranges;
+  const result=[];
+  const checkedUntil=Math.min(lane.checkedUntil,camera.checkedUntil);
+  let index=0;
+  for(const absence of vacancies){
+    while(index<lane.intervals.length&&lane.intervals[index].end<=absence.start)index++;
+    const interval=lane.intervals[index];
+    if(!interval)break;
+    if(interval.start>absence.start)continue;
+    const start=absence.start+thresholdMs;
+    const end=Math.min(interval.end,absence.end);
+    if(end<start)continue;
+    result.push({
+      start,end,cameraExit:absence.start,intervalStart:interval.start,
+      provisional:interval.provisional||absence.provisional||end>checkedUntil,
+    });
+  }
+  lane.delayCache={thresholdMs,intervals:lane.intervals,vacancies,ranges:result};
+  return result;
+}
+
+function timelineRounds(lanes){
+  const intervals=lanes.filter(lane=>!lane.reference&&lane.source==="presenceSensor")
+    .flatMap(lane=>lane.intervals).sort((a,b)=>a.start-b.start);
+  const rounds=[];
+  for(const {start,end,closed} of intervals){
+    const last=rounds.at(-1);
+    if(last&&start<=last.end+(last.closed?6000:0)){
+      if(end>last.end)Object.assign(last,{end,closed});
+      else if(end===last.end)last.closed=last.closed&&closed;
+    }else rounds.push({start,end,closed});
+  }
+  return rounds;
+}
+
+function timelineDetail(lane,interval,at){
+  const duration=(interval.end-interval.start)/1000;
+  const seconds=Math.floor(duration);
+  const clock=[Math.floor(seconds/3600),Math.floor((seconds%3600)/60),seconds%60]
+    .map(value=>String(value).padStart(2,"0")).join(":");
+  const information=[
+    lane.label,`시작 ${timelineTime(interval.start)}`,
+    interval.closed?`해제 ${timelineTime(interval.end)}`:`${timelineTime(interval.end)}까지 해제 미확인`,
+    `유지 ${clock} (시:분:초)`
+  ];
+  if(interval.provisional)information.push("실시간 상태 기준 · 이력 확인 전");
+  const delayed=lane.delays.filter(range=>range.intervalStart===interval.start);
+  const marked=delayed.find(range=>at>=range.start&&at<=range.end)||delayed[0];
+  if(marked){
+    const elapsed=((marked.end-marked.cameraExit)/1000).toLocaleString("ko-KR",{maximumFractionDigits:3});
+    information.push(`카메라 감지 해제 ${timelineTime(marked.cameraExit)} · 퇴실 후 재실 유지 ${elapsed}초`);
+    if(marked.provisional&&!interval.provisional)information.push("실시간 상태 기준 · 이력 확인 전");
+  }
+  const reference=timelineGeometry.lanes.find(item=>item.reference);
+  if(reference&&lane.source==="presenceSensor"&&interval.closed){
+    const camera=reference.intervals;
+    let i=firstChartItemAt(camera,interval.start,"end");
+    while(i<camera.length&&camera[i].end<=interval.start)i++;
+    const match=camera[i];
+    if(match?.closed&&match.start<interval.end&&!(camera[i+1]?.start<interval.end)){
+      const diff=(interval.end-match.end)/1000;
+      information.push(`카메라 해제 ${timelineTime(match.end).slice(11)} 대비 ${diff===0?"동시":
+        Math.abs(diff).toLocaleString("ko-KR",{maximumFractionDigits:3})+"초 "+(diff>0?"늦음":"빠름")}`);
+    }
+  }
+  $("timelineDetail").textContent=information.join(" · ");
+}
+
+function timelineVisibleRange(){
+  const minutes=Number($("timelineRange").value);
+  return timelineZoom||[minutes?Math.max(timeline.start,timeline.end-minutes*60000):timeline.start,timeline.end];
+}
+
+function setTimelineRange(start,span){
+  const current=timelineVisibleRange();
+  const fullSpan=timeline.end-timeline.start;
+  span=Math.round(Math.min(fullSpan,Math.max(Math.min(1000,fullSpan),span)));
+  start=clampChartStart(timeline,start,span);
+  const end=start+span;
+  if(start===current[0]&&end===current[1])return false;
+  timelineZoom=[start,end];
+  scheduleTimelineDraw();
+  return true;
+}
+
+function scheduleTimelineDraw(){
+  if(timelineDrawFrame)return;
+  timelineDrawFrame=requestAnimationFrame(()=>{
+    timelineDrawFrame=0;
+    drawPresenceTimeline();
+  });
+}
+
+function drawPresenceTimeline(){
+  if(!timeline||$("timelineContent").hidden)return;
+  const selected=timelineLanes();
+  $("timelineScroll").hidden=!selected.length;
+  $("timelineEmpty").hidden=Boolean(selected.length);
+  if(!selected.length){
+    timelineGeometry=null;
+    return;
+  }
+  const canvas=$("timelineCanvas"),width=canvas.clientWidth;
+  if(!width)return;
+  const camera=timeline.lanes.find(lane=>lane.reference);
+  if(camera)timelineIntervals(camera);
+  const hint=$("timelineDelayHint");
+  hint.hidden=Boolean(camera?.vacancies.length);
+  const hintText=camera?"기준 카메라 퇴실 기록이 있어야 비교할 수 있습니다.":"기준 카메라를 연동하면 비교할 수 있습니다.";
+  if(hint.textContent!==hintText)hint.textContent=hintText;
+  const lanes=selected.map(lane=>{
+    const intervals=timelineIntervals(lane);
+    return {...lane,intervals,delays:timelineDelayRanges(lane,camera)};
+  });
+  const left=Math.min(180,Math.round(width*.34)),plotWidth=width-left-18,row=37,top=25;
+  const plotBottom=top+lanes.length*row,height=plotBottom+41;
+  const scale=window.devicePixelRatio||1;
+  canvas.width=Math.round(width*scale);
+  canvas.height=Math.round(height*scale);
+  canvas.style.height=height+"px";
+  const ctx=canvas.getContext("2d");
+  ctx.scale(scale,scale);
+  const [start,end]=timelineVisibleRange();
+  const last=timeline.end;
+  const axis=chartTimeAxis(start,Math.max(start+1,end),plotWidth,true);
+  const x=at=>left+(at-axis.start)/(axis.end-axis.start)*plotWidth;
+  const timeAt=px=>Math.round(axis.start+(px-left)/plotWidth*(axis.end-axis.start));
+  timelineGeometry={lanes,left,row,top,plotBottom,plotRight:left+plotWidth,plotWidth,timeAt};
+  canvas.classList.toggle("can-pan",end-start<timeline.end-timeline.start);
+  canvas.classList.toggle("is-panning",Boolean(timelineDrag?.pan&&timelineDrag.moved));
+  $("timelineReset").disabled=!timelineZoom;
+  ctx.font="11px system-ui, sans-serif";
+  ctx.fillStyle="#f8fafc";
+  ctx.fillRect(left,top,plotWidth,plotBottom-top);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left,0,plotWidth,plotBottom);
+  ctx.clip();
+  const rounds=timeline.rounds??=timelineRounds(lanes);
+  let rightLabel=left-12;
+  rounds.forEach((band,i)=>{
+    if(band.end<=axis.start||band.start>=axis.end)return;
+    const lo=Math.max(left,x(band.start)),hi=Math.min(left+plotWidth,x(band.end));
+    ctx.fillStyle="#e6ecf3";
+    ctx.fillRect(lo,top,Math.max(1,hi-lo),plotBottom-top);
+    const name=`${i+1}회차`,labelWidth=ctx.measureText(name).width;
+    if(hi-lo>=labelWidth&&lo>rightLabel+8){
+      ctx.fillStyle="#475569";
+      ctx.fillText(name,lo+2,16);
+      rightLabel=lo+labelWidth;
+    }
+  });
+  for(const tick of axis.ticks){
+    ctx.fillStyle="#ced8e5";
+    ctx.fillRect(x(tick.time),top,1,plotBottom-top);
+  }
+  lanes.forEach((lane,index)=>{
+    const y=top+index*row;
+    ctx.fillStyle="#dbe3ed";
+    ctx.fillRect(left,y+row-1,plotWidth,1);
+    for(const interval of lane.intervals){
+      if(interval.end<=axis.start||interval.start>=axis.end)continue;
+      const lo=Math.max(left,x(interval.start)),hi=Math.min(left+plotWidth,x(interval.end));
+      ctx.fillStyle=lane.reference?"#334155":lane.color;
+      ctx.globalAlpha=interval.closed&&!interval.provisional ? .87 : .45;
+      ctx.fillRect(lo,y+8,Math.max(2,hi-lo),20);
+      ctx.globalAlpha=1;
+      if(timelineSelected?.deviceId===lane.deviceId&&timelineSelected.start===interval.start){
+        ctx.strokeStyle="#0f172a";
+        ctx.strokeRect(lo,y+7,Math.max(2,hi-lo),22);
+      }
+    }
+    for(const range of lane.delays){
+      if(range.end<axis.start||range.start>axis.end)continue;
+      const lo=Math.max(left,Math.min(x(range.start),left+plotWidth-2));
+      const width=Math.max(2,Math.min(left+plotWidth,x(range.end))-lo);
+      ctx.fillStyle="#fecaca88";
+      ctx.fillRect(lo,y+8,width,20);
+      ctx.strokeStyle="#b42318";
+      ctx.lineWidth=2;
+      if(range.provisional)ctx.setLineDash([4,2]);
+      ctx.strokeRect(lo,y+7,width,22);
+      ctx.setLineDash([]);
+      ctx.lineWidth=1;
+    }
+  });
+  if(last>=axis.start&&last<=axis.end){
+    ctx.fillStyle="#64748b";
+    ctx.fillRect(Math.min(x(last),left+plotWidth-1),top,1,plotBottom-top);
+  }
+  if(timelineDrag&&!timelineDrag.pan){
+    ctx.fillStyle="#1d4ed833";
+    ctx.fillRect(Math.min(timelineDrag.start,timelineDrag.end),top,Math.abs(timelineDrag.end-timelineDrag.start),plotBottom-top);
+  }
+  ctx.restore();
+  lanes.forEach((lane,index)=>{
+    const y=top+index*row;
+    ctx.fillStyle="#111827";
+    ctx.fillText(lane.label,8,y+15,left-16);
+    ctx.fillStyle=lane.health==="OFFLINE"?"#b42318":"#475569";
+    const source=lane.reference?"기준 카메라":lane.source==="cameraEvent"?"카메라":lane.source==="motionSensor"?"움직임":"재실 센서";
+    const detail=lane.otherRoom?` · ${lane.room||"Room 미지정"}`:"";
+    ctx.fillText(source+detail+(lane.health==="OFFLINE"?" · OFFLINE":""),8,y+29,left-16);
+  });
+  ctx.textAlign="center";
+  ctx.fillStyle="#475569";
+  for(const tick of axis.ticks){
+    if(!tick.label)continue;
+    const px=x(tick.time);
+    if(px>left+plotWidth-18)continue;
+    ctx.fillText(tick.label,px,plotBottom+15);
+    if(tick.date)ctx.fillText(tick.date,px,plotBottom+30);
+  }
+  if(timelineSelected){
+    const lane=lanes.find(item=>item.deviceId===timelineSelected.deviceId);
+    const interval=lane?.intervals.find(item=>item.start===timelineSelected.start);
+    if(interval)timelineDetail(lane,interval,timelineSelected.at);
+  }
+}
+
+function timelinePollParams(extra){
+  const params=new URLSearchParams({
+    jobId:timeline.jobId,recordingId:timeline.recordingId,...extra,
+  });
+  for(const deviceId of timeline.selectedIds)params.append("deviceIds",deviceId);
+  return params;
+}
+
+function timelineCheckRecording(result){
+  if(!result.recordingError)return true;
+  timeline.archiveError=result.recordingError;
+  timelineStop();
+  timelineStatusText();
+  return false;
+}
+
+function timelineFinishUpdate(){
+  if(timelineLanes().some(lane=>lane.history.size-lane.initialEvents+lane.statusPoints.size>=timelineLiveEventLimit)){
+    timelineStop();
+    timeline.limitReached=true;
+    timeline.historyError="누적 이벤트 상한에 도달했습니다. 최신 리포트를 조회한 후 추적을 다시 시작하세요.";
+  }
+  timeline.rounds=null;
+  timelineStatusText();
+  drawPresenceTimeline();
+}
+
+async function timelinePollStatus(run){
+  let wait=timeline.statusPollMs;
+  try{
+    const result=await getJSON("/api/presence-timeline?"+timelinePollParams({mode:"status"}),timelineAbort.signal);
+    if(run!==timelineRun)return;
+    if(!timelineCheckRecording(result))return;
+    timeline.liveError="";
+    for(const update of result.lanes){
+      const lane=timeline.lanes.find(item=>item.deviceId===update.deviceId);
+      if(!lane)continue;
+      lane.intervals=null;
+      lane.health=update.health;
+      if(update.health==="OFFLINE"){
+        lane.offlineSince=update.healthAt??lane.offlineSince??lane.sampleAt;
+        continue;
+      }
+      lane.offlineSince=null;
+      if(update.point)lane.sampleAt=Math.max(lane.sampleAt,result.at+1);
+      if(update.point?.[0]>=timeline.start&&update.point[0]<=result.at&&!lane.history.has(update.point[0])){
+        timelineAddPoints(lane.statusPoints,[update.point]);
+      }
+    }
+    timeline.end=Math.max(timeline.end,result.at);
+  }catch(error){
+    if(run!==timelineRun)return;
+    timeline.liveError=`상태 갱신 지연 (${error.message})`;
+    wait=15000;
+  }
+  timelineFinishUpdate();
+  if(run===timelineRun)timelineTimer=setTimeout(()=>timelinePollStatus(run),wait);
+}
+
+async function timelinePollHistory(run){
+  try{
+    const after=Math.min(...timelineLanes().map(lane=>lane.checkedUntil));
+    const result=await getJSON("/api/presence-timeline?"+timelinePollParams({after}),timelineAbort.signal);
+    if(run!==timelineRun)return;
+    if(!timelineCheckRecording(result))return;
+    timeline.historyError="";
+    for(const update of result.lanes){
+      const lane=timeline.lanes.find(item=>item.deviceId===update.deviceId);
+      if(!lane)continue;
+      lane.intervals=null;
+      timelineAddPoints(lane.history,update.points);
+      lane.checkedUntil=result.end;
+      lane.sampleAt=Math.max(lane.sampleAt,result.end);
+      for(const at of lane.statusPoints.keys()){
+        if(lane.history.has(at))lane.statusPoints.delete(at);
+      }
+    }
+    timeline.end=Math.max(timeline.end,result.end);
+  }catch(error){
+    if(run!==timelineRun)return;
+    timeline.historyError=`이력 보충 지연 (${error.message})`;
+    if(timeline.end-Math.min(...timelineLanes().map(lane=>lane.checkedUntil))>900000){
+      timelineStop();
+      timeline.historyError="최근 이력의 공백이 15분을 넘었습니다. 리포트를 다시 조회하세요.";
+    }
+  }
+  timelineFinishUpdate();
+  if(run===timelineRun)timelineHistoryTimer=setTimeout(()=>timelinePollHistory(run),timelineHistoryDelay);
+}
+
+async function timelineActivate(){
+  if(!timeline||$("timelineLive").disabled)return;
+  timelineAbort=new AbortController();
+  const run=++timelineRun;
+  timeline.starting=true;
+  timeline.archiveError=timeline.liveError=timeline.historyError="";
+  timeline.recordingName="";
+  timelineStatusText();
+  try{
+    const recording=await postJSON("/api/presence-timeline/recording",{
+      jobId:timeline.jobId,deviceIds:[...timeline.selectedIds],
+    },timelineAbort.signal);
+    if(run!==timelineRun)return;
+    timeline.recordingId=recording.recordingId;
+    timeline.recordingName=recording.filename;
+  }catch(error){
+    if(run!==timelineRun)return;
+    timeline.archiveError=error.message;
+    timelineStop();
+    timelineStatusText();
+    return;
+  }
+  timeline.starting=false;
+  timeline.hasTracked=true;
+  $("timelineRange").value="15";
+  timelineZoom=null;
+  timelineStatusText();
+  drawPresenceTimeline();
+  void timelinePollStatus(run);
+  void timelinePollHistory(run);
+}
+
+function timelineSelect(lane,interval,at){
+  timelineSelected={deviceId:lane.deviceId,start:interval.start,at};
+  drawPresenceTimeline();
+}
+
+function timelinePointerOnPlot(event,g){
+  return g&&event.offsetX>=g.left&&event.offsetX<=g.plotRight&&event.offsetY>=g.top&&event.offsetY<g.plotBottom;
+}
+
+function setupPresenceTimeline(){
+  const canvas=$("timelineCanvas");
+  const picker=$("timelineDevicePicker"),summary=$("timelineDeviceSummary");
+  const list=$("timelineDeviceList"),all=$("timelineDeviceAll");
+  const threshold=$("timelineDelayThreshold");
+  for(let seconds=51;seconds<=60;seconds++)threshold.append(new Option(`${seconds}초`,String(seconds)));
+  try{
+    const saved=localStorage.getItem(TIMELINE_DELAY_THRESHOLD_KEY);
+    if([...threshold.options].some(option=>option.value===saved))threshold.value=saved;
+  }catch(e){}
+  const updateThresholdLabel=()=>{
+    $("timelineDelayKey").textContent=`카메라 퇴실 후 재실 유지 ${threshold.value}초 이상`;
+  };
+  updateThresholdLabel();
+  threshold.onchange=()=>{
+    try{localStorage.setItem(TIMELINE_DELAY_THRESHOLD_KEY,threshold.value);}catch(e){}
+    updateThresholdLabel();
+    drawPresenceTimeline();
+  };
+  new ResizeObserver(drawPresenceTimeline).observe(canvas.parentElement);
+  $("timelineLive").onclick=timelineActivate;
+  $("timelineLiveStop").onclick=()=>{
+    timelineStop();
+    timelineStatusText();
+  };
+  summary.onclick=event=>{
+    if(summary.getAttribute("aria-disabled")==="true")event.preventDefault();
+  };
+  document.addEventListener("click",event=>{
+    if(picker.open&&!picker.contains(event.target))picker.open=false;
+  });
+  picker.addEventListener("keydown",event=>{
+    if(event.key==="Escape"&&picker.open){
+      picker.open=false;
+      summary.focus();
+    }
+  });
+  const updateSelection=()=>{
+    timeline.selectedIds=new Set([...list.querySelectorAll("input:checked")].map(input=>input.value));
+    timelineSelected=null;
+    timeline.rounds=null;
+    $("timelineDetail").textContent="막대를 선택하면 재실 시작, 해제, 유지시간을 확인할 수 있습니다.";
+    timelineStatusText();
+    drawPresenceTimeline();
+  };
+  list.onchange=updateSelection;
+  all.onchange=()=>{
+    for(const input of list.querySelectorAll("input"))input.checked=all.checked;
+    updateSelection();
+  };
+  const reset=()=>{
+    timelineZoom=null;
+    timelineControls();
+    drawPresenceTimeline();
+  };
+  $("timelineRange").onchange=reset;
+  $("timelineReset").onclick=reset;
+  canvas.ondblclick=reset;
+  canvas.addEventListener("wheel",event=>{
+    const g=timelineGeometry;
+    if(timelineDrag||event.ctrlKey||event.metaKey||!timelinePointerOnPlot(event,g))return;
+    const [start,end]=timelineVisibleRange(),span=end-start;
+    const unit=event.deltaMode===1?32:event.deltaMode===2?160:1;
+    const sideways=Math.abs(event.deltaX)>Math.abs(event.deltaY)||event.shiftKey;
+    const delta=(sideways?(event.deltaX||event.deltaY):event.deltaY)*unit;
+    if(!delta)return;
+    if(sideways){
+      if(setTimelineRange(start+delta*span/g.plotWidth,span))event.preventDefault();
+    }else{
+      const factor=Math.exp(Math.max(-240,Math.min(240,delta))*0.0025);
+      const nextSpan=Math.round(Math.min(timeline.end-timeline.start,Math.max(1000,span*factor)));
+      const position=(event.offsetX-g.left)/g.plotWidth;
+      if(setTimelineRange(start+position*(span-nextSpan),nextSpan))event.preventDefault();
+    }
+  },{passive:false});
+  canvas.onpointerdown=event=>{
+    const g=timelineGeometry;
+    if(timelineDrag||event.button!==0||!timelinePointerOnPlot(event,g))return;
+    const [start,end]=timelineVisibleRange(),span=end-start;
+    timelineDrag={
+      pointerId:event.pointerId,start:event.offsetX,end:event.offsetX,clientX:event.clientX,
+      rangeStart:start,span,pan:!event.shiftKey&&span<timeline.end-timeline.start,moved:false,
+    };
+    canvas.setPointerCapture(event.pointerId);
+  };
+  canvas.onpointermove=event=>{
+    const g=timelineGeometry,drag=timelineDrag;
+    if(!g||drag?.pointerId!==event.pointerId)return;
+    const dx=event.clientX-drag.clientX;
+    if(Math.abs(dx)>6)drag.moved=true;
+    if(!drag.moved)return;
+    if(drag.pan)setTimelineRange(drag.rangeStart-dx*drag.span/g.plotWidth,drag.span);
+    else drag.end=Math.max(g.left,Math.min(g.plotRight,event.offsetX));
+    scheduleTimelineDraw();
+  };
+  canvas.onpointerup=event=>{
+    const g=timelineGeometry,drag=timelineDrag;
+    if(!g||drag?.pointerId!==event.pointerId)return;
+    timelineDrag=null;
+    if(!drag.pan&&drag.moved&&Math.abs(drag.start-drag.end)>6){
+      const start=g.timeAt(Math.min(drag.start,drag.end)),end=g.timeAt(Math.max(drag.start,drag.end));
+      setTimelineRange(start,end-start);
+    }else if(!drag.moved){
+      const lane=g.lanes[Math.floor((event.offsetY-g.top)/g.row)];
+      const index=lane&&firstChartItemAt(lane.intervals,g.timeAt(drag.start-2),"end");
+      const interval=lane?.intervals[index];
+      if(interval&&interval.start<=g.timeAt(drag.start+2))timelineSelect(lane,interval,g.timeAt(drag.start));
+    }
+    scheduleTimelineDraw();
+  };
+  const cancelDrag=event=>{
+    if(timelineDrag?.pointerId!==event.pointerId)return;
+    timelineDrag=null;
+    scheduleTimelineDraw();
+  };
+  canvas.onpointercancel=cancelDrag;
+  canvas.onlostpointercapture=cancelDrag;
+  canvas.onkeydown=event=>{
+    const g=timelineGeometry;
+    if(!g||!["ArrowLeft","ArrowRight","ArrowUp","ArrowDown"].includes(event.key))return;
+    event.preventDefault();
+    const at=timelineSelected?.start??g.timeAt(g.left);
+    const index=g.lanes.findIndex(lane=>lane.deviceId===timelineSelected?.deviceId);
+    const delta=event.key==="ArrowDown"?1:event.key==="ArrowUp"?-1:0;
+    const lane=g.lanes[Math.min(g.lanes.length-1,Math.max(0,index+delta))];
+    if(!lane?.intervals.length)return;
+    const found=firstChartItemAt(lane.intervals,at,"start");
+    const step=index<0||delta?0:event.key==="ArrowLeft"?-1:1;
+    const interval=lane.intervals[Math.min(lane.intervals.length-1,Math.max(0,found+step))];
+    timelineSelect(lane,interval);
+  };
+}
+
+function chartTimeAxis(first,last,plotWidth,exactBounds,forceDateLabels=false){
   const day=86400000,kstOffset=9*3600000;
   const span=last-first;
   const pad=exactBounds?0:Math.max(500,(10000-span)/2,span*0.015);
@@ -5768,7 +7650,7 @@ function chartTimeAxis(first,last,plotWidth,exactBounds){
   const end=exactBounds?last:Math.ceil((last+pad+kstOffset)/step)*step-kstOffset;
   const firstTick=Math.ceil((start+kstOffset)/step)*step-kstOffset;
   const firstDate=formatChartTooltipTime(start).slice(0,10),lastDate=formatChartTooltipTime(end).slice(0,10);
-  const showDates=firstDate!==lastDate,dayTicks=step>=day;
+  const showDates=forceDateLabels||firstDate!==lastDate,dayTicks=step>=day;
   const showYear=firstDate.slice(0,4)!==lastDate.slice(0,4);
   const labelEvery=Math.max(1,Math.ceil(64*(end-start)/(plotWidth*step)));
   const ticks=[];
@@ -5805,7 +7687,7 @@ function chartStateIntervals(points){
     const previous=states.get(point.source);
     if(previous?.v===point.v)continue;
     if(previous&&previous.t<point.t){
-      intervals.push({start:previous.t,end:point.t,v:previous.v});
+      intervals.push({start:previous.t,end:point.t,v:previous.v,nextV:point.v});
     }
     states.set(point.source,point);
   }
@@ -5865,6 +7747,7 @@ function renderFluctuationChart(target,legend,series,metric,axis,W,zoomed){
   svg+=text("chart-axis-title",(L+R)/2,H-6,"middle","시간 (KST)");
 
   const positions=new Map();
+  const stateVisible=value=>metric==="presence_absence"||value===Number(metric==="presence");
   for(const {name,color,points,intervals} of series){
     const from=firstChartItemAt(points,axis.start,"t");
     const to=firstChartItemAt(points,axis.end+1,"t");
@@ -5873,11 +7756,18 @@ function renderFluctuationChart(target,legend,series,metric,axis,W,zoomed){
       const coordinates=connected.map(p=>`${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
       if(connected.length>1)svg+=`<polyline class="chart-line" clip-path="url(#${clipId})" stroke="${color}" points="${coordinates}"/>`;
     }
-    if(eventsOnly&&zoomed){
+    if(eventsOnly){
       for(const span of intervals){
         const start=Math.max(span.start,axis.start),end=Math.min(span.end,axis.end);
-        if(start>=end)continue;
-        svg+=`<line class="chart-state-line" x1="${x(start)}" y1="${y(span.v)}" x2="${x(end)}" y2="${y(span.v)}" stroke="${color}"/>`;
+        const zoomClass=zoomed?" chart-state-line-zoomed":"";
+        if(stateVisible(span.v)&&start<end){
+          const stateClass=span.v===0?" chart-state-absence":"";
+          svg+=`<line class="chart-state-line${zoomClass}${stateClass}" x1="${x(start)}" y1="${y(span.v)}" x2="${x(end)}" y2="${y(span.v)}" stroke="${color}"/>`;
+        }
+        if((stateVisible(span.v)||stateVisible(span.nextV))&&span.end>=axis.start&&span.end<=axis.end){
+          const transitionClass=zoomed?" chart-state-transition-zoomed":"";
+          svg+=`<line class="chart-state-transition${transitionClass}" x1="${x(span.end)}" y1="${y(span.v)}" x2="${x(span.end)}" y2="${y(span.nextV)}" stroke="${color}"/>`;
+        }
       }
     }
     for(const point of points.slice(from,to)){
@@ -5895,8 +7785,8 @@ function renderFluctuationChart(target,legend,series,metric,axis,W,zoomed){
   for(const group of groups){
     if(!group.draw)continue;
     const repeated=group.records.length>1;
-    svg+=`<circle class="chart-dot" cx="${group.x}" cy="${group.y}" r="${repeated?5:4}" fill="${group.color}"/>`;
-    if(repeated)svg+=`<circle class="chart-overlap" cx="${group.x}" cy="${group.y}" r="6"/>`;
+    svg+=`<circle class="chart-dot" cx="${group.x}" cy="${group.y}" r="${repeated?7:eventsOnly?6:4}" fill="${group.color}"/>`;
+    if(repeated)svg+=`<circle class="chart-overlap" cx="${group.x}" cy="${group.y}" r="8"/>`;
   }
 
   target.innerHTML=svg+'</svg><div class="chart-tooltip" hidden></div>';
@@ -5950,7 +7840,7 @@ function drawFluctuationCharts(){
   }
   data.widths=widths;
   data.renderedZoom=data.zoom;
-  const axis=data.zoom?chartTimeAxis(data.zoom.start,data.zoom.end,plotWidth,true):data.baseAxis;
+  const axis=data.zoom?chartTimeAxis(data.zoom.start,data.zoom.end,plotWidth,true,true):data.baseAxis;
   renderFluctuationChart(single,$("chartSingleLegend"),data.selected,data.metric,axis,widths[0],Boolean(data.zoom));
   renderFluctuationChart(all,$("chartAllLegend"),data.series,data.metric,axis,widths[1],Boolean(data.zoom));
   updateChartZoomControls(data.zoom);
@@ -6094,7 +7984,7 @@ async function refreshFluctuationCharts(){
     for(const item of byDevice.values()){
       item.points.sort((a,b)=>a.t-b.t);
       if(eventsOnly){
-        item.intervals=chartStateIntervals(item.points).filter(span=>showState(span.v));
+        item.intervals=chartStateIntervals(item.points).filter(span=>showState(span.v)||showState(span.nextV));
         item.points=item.points.filter(point=>showState(point.v));
       }
       if(!item.points.length)continue;
@@ -6140,10 +8030,10 @@ function devicesWithoutHumidityHistory(report,byDevice){
     .map(device=>device.label||device.deviceId);
 }
 
-async function postJSON(url,data){
+async function postJSON(url,data,signal){
   let r;
   try{
-    r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),cache:"no-store"});
+    r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),cache:"no-store",signal});
   }catch(e){throw new Error("Python 서버 연결이 끊겼습니다.")}
   let j={};try{j=await r.json()}catch(e){throw new Error("서버 응답 해석 실패")}
   if(!r.ok)throw new Error(j.error||`HTTP ${r.status}`);
@@ -6156,7 +8046,7 @@ function currentCameraParams(){
     room:selectedRoomId||'',
     reportStart:lastReportResult?.startDate||$('start')?.value||'',
     reportEnd:lastReportResult?.endDate||$('end')?.value||'',
-    limit:String(lastReportResult?.limitPerDevice||$('limit')?.value||1000)
+    limit:String(lastReportResult?.limitPerDevice||$('limit')?.value||DEFAULT_DEVICE_LIMIT)
   };
 }
 
@@ -6167,20 +8057,83 @@ const cameraToleranceInputs={
   exitAfterSeconds:'cameraExitAfter'
 };
 
+let idleCameraCheckSeq=0;
+let idleCameraKnownRoomKey="";
+let idleCameraKnownLinked=false;
+let idleCameraLinkState="unlinked";
+function setIdleSpecialDayCameraState(state,detail="",forceClear=false){
+  idleCameraLinkState=state;
+  const inputs=[$("idleApplyWeekends"),$("idleApplyHolidays")];
+  const linked=state==="linked";
+  const roomKey=`${$("location")?.value||""}/${selectedRoomId||""}`;
+  const enteringLinked=linked&&(forceClear||roomKey!==idleCameraKnownRoomKey||!idleCameraKnownLinked);
+  const selected=enteringLinked&&inputs.some(input=>input.checked);
+  if(enteringLinked)inputs.forEach(input=>input.checked=false);
+  if(state==="linked"||state==="unlinked"){
+    idleCameraKnownRoomKey=roomKey;
+    idleCameraKnownLinked=linked;
+  }
+  inputs.forEach(input=>input.disabled=linked||state==="checking"||state==="error");
+
+  const note=$("idleCameraSpecialNotice");
+  note.hidden=state==="unlinked";
+  note.textContent=state==="linked"
+    ?"카메라 연동 Room에서는 매일 시작·종료 및 주말·공휴일 시간 설정을 적용하지 않습니다."
+    :state==="checking"
+      ?"선택한 Room의 카메라 연동 상태를 확인 중입니다."
+      :state==="error"
+        ?`카메라 연동 상태를 확인하지 못했습니다. 확인 전까지 옵션을 사용할 수 없습니다. ${detail}`
+        :"";
+  updateIdleDailyTimeFields();
+  $("idleAnalyzeBtn").disabled=!idleReportIsSelected()||idleCameraStateBlocksAnalysis();
+  $("idleHint").textContent=idleFormHint();
+  if(selected){
+    clearIdleResults("카메라 연동 설정으로 매일 및 주말·공휴일 시간 설정을 적용하지 않습니다.");
+    saveDashboardView();
+  }
+  return selected;
+}
+
+async function refreshIdleSpecialDayCameraState(){
+  const locationId=$("location")?.value||"";
+  const roomId=selectedRoomId;
+  const requestSeq=++idleCameraCheckSeq;
+  if(!locationId||!roomId){
+    setIdleSpecialDayCameraState("unlinked");
+    return;
+  }
+  setIdleSpecialDayCameraState("checking");
+  try{
+    const q=new URLSearchParams({location:locationId,room:roomId});
+    const r=await getJSON("/api/camera-config?"+q);
+    if(requestSeq!==idleCameraCheckSeq||locationId!==$("location").value||roomId!==selectedRoomId)return;
+    const cleared=setIdleSpecialDayCameraState(r.config?.cameraDeviceId?"linked":"unlinked");
+    if(cleared)msg("카메라 연동 Room에서는 매일 및 주말·공휴일 시간 설정이 미적용됩니다.","info");
+  }catch(e){
+    if(requestSeq!==idleCameraCheckSeq||locationId!==$("location").value||roomId!==selectedRoomId)return;
+    setIdleSpecialDayCameraState("error",e.message);
+  }
+}
+
 async function openCameraConfig(){
   const x=currentCameraParams();
   if(!x.location||!x.room){msg("먼저 Location과 Room을 선택하세요.","warn");return;}
   try{
     const q=new URLSearchParams({location:x.location,room:x.room});
     const r=await getJSON('/api/camera-config?'+q);
+    if(x.location===$("location").value&&x.room===selectedRoomId){
+      ++idleCameraCheckSeq;
+      const cleared=setIdleSpecialDayCameraState(r.config?.cameraDeviceId?"linked":"unlinked");
+      if(cleared)msg("카메라 연동 Room에서는 매일 및 주말·공휴일 시간 설정이 미적용됩니다.","info");
+    }
     $('cameraConfigRoom').textContent=`${r.locationName||''} · ${r.roomName||''}`;
     const sel=$('cameraDeviceSelect');
-    sel.innerHTML='<option value="">카메라 선택</option>'+(r.devices||[]).map(d=>`<option value="${esc(d.deviceId)}">${esc(d.label)}${d.type?` · ${esc(d.type)}`:''}</option>`).join('');
+    sel.innerHTML='<option value="">카메라 선택</option>'+(r.devices||[]).map(d=>`<option value="${esc(d.deviceId)}">${esc([d.label,d.room,d.type].filter(Boolean).join(" · "))}</option>`).join('');
     const currentId=r.config?.cameraDeviceId||'';
     sel.value=currentId;
     const currentDevice=(r.devices||[]).find(d=>d.deviceId===currentId);
     $('cameraCurrentLink').textContent=currentId
-      ? `현재 연동: ${currentDevice?.label||currentId}`
+      ? `현재 연동: ${currentDevice?[currentDevice.label,currentDevice.room].filter(Boolean).join(" · "):currentId}`
       : '현재 연동: 없음';
     $('cameraUnlinkBtn').disabled=!currentId;
     $('cameraEventMode').value=r.config?.eventMode||'auto';
@@ -6213,11 +8166,16 @@ async function unlinkCameraConfig(){
       minGapMinutes:Number($('cameraMinGap').value||120),
       searchMarginMinutes:360
     });
+    if(x.location===$("location").value&&x.room===selectedRoomId){
+      ++idleCameraCheckSeq;
+      setIdleSpecialDayCameraState("unlinked");
+      if(idleReportIsSelected())void loadPresenceTimeline(lastReportResult);
+    }
     $('cameraDeviceSelect').value='';
     $('cameraCurrentLink').textContent='현재 연동: 없음';
     closeCameraConfig();
     clearIdleResults();
-    msg('카메라 연동을 해제했습니다. 이 Room의 카메라 자동 무인시간 분석은 연동 전까지 사용되지 않습니다.',"info");
+    msg('카메라 연동을 해제했습니다. 이후 두 자동 분석 방식에서 매일 설정한 시작·종료 시간이 적용됩니다.',"info");
   }catch(e){
     msg("카메라 연동 해제 실패: "+e.message,"err");
     btn.disabled=false;
@@ -6249,6 +8207,12 @@ async function saveCameraConfig(){
       ...tolerances,
       searchMarginMinutes:360
     });
+    if(x.location===$("location").value&&x.room===selectedRoomId){
+      ++idleCameraCheckSeq;
+      const cleared=setIdleSpecialDayCameraState(r.config?.cameraDeviceId?"linked":"unlinked","",true);
+      if(cleared)msg("카메라 연동 Room에서는 매일 및 주말·공휴일 시간 설정이 미적용됩니다.","info");
+      if(idleReportIsSelected())void loadPresenceTimeline(lastReportResult);
+    }
     closeCameraConfig();
     clearIdleResults();
     const name=(r.devices||[]).find(d=>d.deviceId===r.config?.cameraDeviceId)?.label||'';
@@ -6272,7 +8236,7 @@ async function openCameraHistory(){
   try{
     const q=new URLSearchParams({location:x.location,room:x.room,reportStart:x.reportStart,reportEnd:x.reportEnd,limit:x.limit});
     const r=await getJSON('/api/camera-events?'+q);
-    $('cameraHistoryMeta').textContent=`${r.camera} · ${r.familyLabel} 기준 · ${r.count}건 (현재 History cache)`;
+    $('cameraHistoryMeta').textContent=[r.camera,r.cameraRoomName,`${r.familyLabel} 기준`,`${r.count}건`].filter(Boolean).join(" · ");
     $('cameraHistoryRows').innerHTML=(r.rows||[]).map(e=>`<tr>
       <td>${esc(e.time)}</td>
       <td class="${e.positive?'camera-positive':'camera-negative'}">${e.positive?'감지':'해제'}</td>
@@ -6292,11 +8256,12 @@ let idleResult=null;
 let idlePrevious=null;
 let idlePreviousError="";
 let idleView="period";
+let idleTrendHour="";
 let idleAnalysisSeq=0;
 let idleAnalysisParams=null;
 let idleReviewSaving=false;
 const idleSummarySelections=new Map();
-const idleFormFields=["idleMode","idleRangeMode","idleRangeStart","idleRangeEnd","idleDailyStart","idleDailyEnd","idleLastExit","idleFirstEntry"];
+const idleFormFields=["idleMode","idleRangeMode","idleRangeStart","idleRangeEnd","idleDailyStart","idleDailyEnd","idleApplyWeekends","idleApplyHolidays","idleLastExit","idleFirstEntry"];
 
 function formatIdleDuration(seconds){
   const total=Math.max(0,Math.round(Number(seconds)||0));
@@ -6316,6 +8281,22 @@ function idleReportIsSelected(){
     lastReportResult?.selectedLocationId===$("location").value;
 }
 
+function idleCameraStateBlocksAnalysis(){
+  return $("idleMode").value!=="manual"&&["checking","error"].includes(idleCameraLinkState);
+}
+
+function updateIdleDailyTimeFields(){
+  const ignored=idleCameraLinkState==="linked"&&$("idleMode").value!=="manual";
+  $("idleDailyStart").disabled=ignored;
+  $("idleDailyEnd").disabled=ignored;
+  $("idleDailyStartLabel").textContent=ignored
+    ?"매일 무인 시작 (카메라 연동 시 미적용)"
+    :"매일 무인 시작";
+  $("idleDailyEndLabel").textContent=ignored
+    ?"매일 무인 종료 (카메라 연동 시 미적용)"
+    :"매일 무인 종료";
+}
+
 function idleFormHint(){
   if(!idleReportIsSelected())return "선택한 Room의 리포트를 먼저 조회하세요.";
   if(lastReportResult.cameraPreparation==="loading")return "기준 카메라의 이전 기록을 준비하고 있습니다…";
@@ -6324,9 +8305,15 @@ function idleFormHint(){
     return "실제 퇴실·입실 시각을 입력하면 연속 무인구간 한 건으로 집계합니다.";
   }
   const rangeNote=$("idleRangeMode").value==="custom"?"기간 시작일과 종료일을 모두 포함합니다. ":"";
-  return rangeNote+($("idleMode").value==="camera"
-    ? "기준 시간대와 겹치는 카메라 퇴실·입실 구간을 날짜별로 찾습니다."
-    : "자정을 넘는 무인시간은 무인 시작일에 합산합니다.");
+  if(idleCameraLinkState==="checking")return "카메라 연동 상태를 확인한 뒤 분석을 시작할 수 있습니다.";
+  if(idleCameraLinkState==="error")return "카메라 연동 상태를 확인할 수 없어 분석을 시작할 수 없습니다.";
+  if(idleCameraLinkState==="linked"){
+    return rangeNote+"카메라 연동 중. 자동·매일 분석은 날짜별 가장 긴 카메라 퇴실·입실 구간을 적용합니다.";
+  }
+  if($("idleMode").value==="camera"){
+    return rangeNote+"카메라 미연동 상태에서는 매일 설정한 시작·종료 시간으로 분석합니다.";
+  }
+  return rangeNote+"자정을 넘는 무인시간은 무인 시작일에 합산합니다.";
 }
 
 function watchCameraPreparation(report){
@@ -6353,7 +8340,11 @@ function clearIdleResults(message){
   $("idleSummaryPicker").open=false;
   $("idleResults").hidden=true;
   $("idleDetailBox").open=false;
-  $("idleAnalyzeBtn").disabled=!idleReportIsSelected();
+  $("idleTrendBox").open=false;
+  idleTrendHour="";
+  $("idleTrendDevice").value="";
+  $("idleTrendStatus").value="all";
+  $("idleAnalyzeBtn").disabled=!idleReportIsSelected()||idleCameraStateBlocksAnalysis();
   $("idleHint").textContent=message||idleFormHint();
 }
 
@@ -6361,11 +8352,11 @@ function updateIdleForm(persist=true){
   const mode=$("idleMode").value;
   $("idleManualFields").hidden=mode!=="manual";
   $("idleScheduleFields").hidden=mode==="manual";
+  $("idleSpecialDayOptions").hidden=mode!=="schedule";
   const custom=$("idleRangeMode").value==="custom";
   $("idleCustomRange").hidden=!custom;
   if(custom&&idleReportIsSelected())defaultIdleCustomDates(lastReportResult);
-  $("idleDailyStartLabel").textContent=mode==="camera"?"기준 시작 시간":"매일 무인 시작";
-  $("idleDailyEndLabel").textContent=mode==="camera"?"기준 종료 시간":"매일 무인 종료";
+  updateIdleDailyTimeFields();
   clearIdleResults();
   if(persist)saveDashboardView();
 }
@@ -6401,9 +8392,18 @@ function idleAnalysisOptions(report){
   const manual=mode==="manual";
   const params={idleMode:mode};
   if(!manual){
-    params.dailyStart=$("idleDailyStart").value;
-    params.dailyEnd=$("idleDailyEnd").value;
-    if(!params.dailyStart||!params.dailyEnd)throw new Error("매일 적용할 시작과 종료 시간을 입력하세요.");
+    if(["checking","error"].includes(idleCameraLinkState)){
+      throw new Error("카메라 연동 상태를 확인한 뒤 다시 시도하세요.");
+    }
+    if(idleCameraLinkState!=="linked"){
+      params.dailyStart=$("idleDailyStart").value;
+      params.dailyEnd=$("idleDailyEnd").value;
+      if(!params.dailyStart||!params.dailyEnd)throw new Error("매일 적용할 시작과 종료 시간을 입력하세요.");
+    }
+    if(mode==="schedule"&&idleCameraLinkState!=="linked"){
+      params.applyWeekends=$("idleApplyWeekends").checked?"1":"0";
+      params.applyHolidays=$("idleApplyHolidays").checked?"1":"0";
+    }
   }
 
   if(manual||$("idleRangeMode").value==="custom"){
@@ -6469,14 +8469,22 @@ function showIdleExplanation(deviceId,device,period,events,previous=false){
   $("idleExplanationTitle").textContent=`${device} · ${basis}${scope}오탐 ${events.length-excluded}건${excluded?` · 제외 ${excluded}건`:""}`;
   $("idleExplanationPeriod").textContent=`분석 기간 ${period}`;
   $("idleReviewStatus").textContent="";
-  $("idleExplanationEvents").innerHTML=events.sort((a,b)=>b.time.localeCompare(a.time)).map(event=>`<li>
+  $("idleExplanationEvents").innerHTML=events.sort((a,b)=>b.time.localeCompare(a.time)).map(event=>`<li data-review-event="${esc(event.reviewId)}">
     <div class="idle-explanation-detection">센서 재실 리포트 <time>${esc(event.time)}</time></div>
     <div>${esc(event.reason)}</div>
     <ul class="idle-explanation-evidence">${event.evidence.map(note=>`<li>${esc(note)}</li>`).join("")}</ul>
+    <div class="idle-review-fields">
+      <label>펌웨어 버전
+        <input type="text" name="firmwareVersion" maxlength="100" autocomplete="off" value="${esc(event.firmwareVersion)}">
+      </label>
+      <label>Remark
+        <textarea name="remark" rows="2" maxlength="500">${esc(event.remark)}</textarea>
+      </label>
+    </div>
     <div class="idle-review-actions">
       <span class="idle-review-state">${idleReviewLabels[event.reviewDecision]}</span>
-      <button type="button" class="ghost" data-idle-review="confirmed" data-event-id="${esc(event.reviewId)}"${event.reviewDecision==="confirmed"?" disabled":""}>오탐 확정</button>
-      <button type="button" class="ghost" data-idle-review="excluded" data-event-id="${esc(event.reviewId)}"${event.reviewDecision==="excluded"?" disabled":""}>오탐 제외</button>
+      <button type="button" class="ghost" data-idle-review="confirmed" data-event-id="${esc(event.reviewId)}">오탐 확정</button>
+      <button type="button" class="ghost" data-idle-review="excluded" data-event-id="${esc(event.reviewId)}">오탐 제외</button>
       ${event.reviewDecision!=="auto"?`<button type="button" class="ghost" data-idle-review="auto" data-event-id="${esc(event.reviewId)}">자동 판정으로 되돌리기</button>`:""}
     </div>
   </li>`).join("");
@@ -6512,16 +8520,19 @@ async function saveIdleReview(button){
   const dialog=$("idleExplanationDialog");
   const {deviceId,previous}=dialog.dataset;
   const {eventId,idleReview:decision}=button.dataset;
+  const record=button.closest("[data-review-event]");
+  const firmwareVersion=record.querySelector('[name="firmwareVersion"]').value;
+  const remark=record.querySelector('[name="remark"]').value;
   const current=()=>sequence===idleAnalysisSeq&&report===lastReportResult&&idleReportIsSelected();
   const showing=()=>dialog.open&&dialog.dataset.deviceId===deviceId&&dialog.dataset.previous===previous&&current();
-  const controls=dialog.querySelectorAll("button[data-idle-review]:enabled");
+  const controls=dialog.querySelectorAll("button[data-idle-review]:enabled,.idle-review-fields :is(input,textarea):enabled");
   const status=$("idleReviewStatus");
   idleReviewSaving=true;
   controls.forEach(control=>control.disabled=true);
   status.textContent="판정을 저장하고 있습니다…";
   let saved=false;
   try{
-    await postJSON("/api/idle-event-review",{eventId,decision});
+    await postJSON("/api/idle-event-review",{eventId,decision,firmwareVersion,remark});
     saved=true;
     if(!current())return;
     const isPrevious=previous==="1";
@@ -6532,8 +8543,21 @@ async function saveIdleReview(button){
     else idleResult=result;
     renderIdleResults();
     if(showing()){
+      const drafts=new Map();
+      for(const row of dialog.querySelectorAll("[data-review-event]")){
+        if(row.dataset.reviewEvent===eventId)continue;
+        const edits=[...row.querySelectorAll(".idle-review-fields :is(input,textarea)")].filter(field=>field.value!==field.defaultValue);
+        if(edits.length)drafts.set(row.dataset.reviewEvent,new Map(edits.map(field=>[field.name,field.value])));
+      }
       if(isPrevious)showIdlePreviousDevice(deviceId);
       else showIdleFalseDevice(deviceId);
+      for(const row of dialog.querySelectorAll("[data-review-event]")){
+        const edits=drafts.get(row.dataset.reviewEvent);
+        if(!edits)continue;
+        for(const field of row.querySelectorAll(".idle-review-fields :is(input,textarea)")){
+          if(edits.has(field.name))field.value=edits.get(field.name);
+        }
+      }
       status.textContent=decision==="auto"?"자동 판정으로 되돌렸습니다.":`${idleReviewLabels[decision]} 판정을 저장했습니다.`;
     }
   }catch(e){
@@ -6670,6 +8694,7 @@ function renderIdleResults(){
   $("idleSummary").hidden=!shown;
   $("idleDevicesSection").hidden=!shown;
   $("idleEventsSection").hidden=!shown;
+  $("idleTrendSection").hidden=!shown;
   if(!shown){
     const unresolved=(r.unresolved||[]).find(row=>row.date===date);
     $("idleHint").textContent=`${date} · 확인 필요 · ${unresolved?.reason||"집계된 무인구간이 없습니다."}`;
@@ -6681,9 +8706,13 @@ function renderIdleResults(){
   const camera=r.camera?.label||r.cameraVerification?.cameraLabel;
   const cameraInfo=camera?` · 카메라 ${camera}`:"";
   const pending=!byDay&&r.unresolvedCount?` · 확인 필요 ${r.unresolvedCount}일`:"";
+  const scheduleTypeLabels={weekend:"주말 24시간",holiday:"공휴일 24시간","weekend-holiday":"주말·공휴일 24시간"};
+  const scheduleNote=byDay
+    ? scheduleTypeLabels[day.scheduleType]||""
+    : [r.applyWeekends&&"주말 24시간 반영",r.applyHolidays&&"공휴일 24시간 반영"].filter(Boolean).join(" · ");
   const entryCheck=r.cameraEntryCheck;
   const missedRule=idleMissedRule(entryCheck);
-  $("idleHint").textContent=`${byDay?date+" · ":"기간 누적 · "}${idleDateText(start)} ~ ${idleDateText(end)}${cameraInfo}${pending} · ${r.rule}${missedRule?" · "+missedRule:""}`;
+  $("idleHint").textContent=`${byDay?date+" · ":"기간 누적 · "}${idleDateText(start)} ~ ${idleDateText(end)}${scheduleNote?" · "+scheduleNote:""}${cameraInfo}${pending} · ${r.rule}${missedRule?" · "+missedRule:""}`;
   $("idleDeviceTitle").textContent=byDay?`${date} Device별 결과 · OFFLINE 제외`:"Device별 누적 결과 · OFFLINE 제외";
   if(idlePrevious){
     const manual=idlePrevious.manualStart
@@ -6711,10 +8740,11 @@ function renderIdleResults(){
       const dateButton=`<button class="idle-day-link" type="button" data-idle-day="${esc(row.date)}">${esc(row.date)}</button>`;
       if(row.reason)return `<tr><td>${dateButton}</td><td colspan="8">${esc(row.reason)}</td><td class="idle-verdict-bad">확인 필요</td></tr>`;
       const evidence=row.cameraLastDetection
-        ? `<div class="camera-source">카메라 ${esc(row.cameraLastDetection)} → ${esc(row.cameraFirstDetection)} · ${esc(row.cameraConfidence)}</div>`
+        ? `<div class="camera-source">카메라 ${esc(row.cameraLastDetection)} → ${row.cameraOpenEnded?"조회 종료":esc(row.cameraFirstDetection)} · ${esc(row.cameraConfidence)}</div>`
         : "";
+      const scheduleLabel=scheduleTypeLabels[row.scheduleType];
       const stats=row.onlineSensorSummary;
-      return `<tr><td>${dateButton}</td><td>${esc(row.start)} ~ ${esc(row.end)}${evidence}</td>
+      return `<tr><td>${dateButton}</td><td>${esc(row.start)} ~ ${esc(row.end)}${scheduleLabel?`<div class="camera-source">${esc(scheduleLabel)}</div>`:""}${evidence}</td>
         <td>${formatIdleDuration(row.seconds)}</td><td>${presentCount(stats)}</td><td>${stats.notPresentEvents}</td>
         <td>${stats.episodes}</td><td>${stats.falseDeviceCount}</td><td>${idleOnlineRate(stats)}</td><td>${idleMissedCount(stats)}</td>
         <td class="${stats.deviceCount?verdictClass(stats):""}">${stats.deviceCount?esc(stats.verdict):"집계 대상 없음"}</td></tr>`;
@@ -6753,6 +8783,193 @@ function renderIdleResults(){
       <td class="${row.reviewDecision==="excluded"?"":verdictClass(row)}">${esc(row.reviewDecision==="confirmed"?"오탐 확정":row.verdict)}</td>
       <td>${esc(row.judgmentReason||"—")}${row.cameraTime&&row.verdict!=="미탐"?`<div class="camera-source">${esc(row.cameraTime)}</div>`:""}</td></tr>`
   ).join("")||'<tr><td colspan="8" style="text-align:center">오탐·미탐 및 지연 감지 기록 없음</td></tr>';
+  renderIdleTrend();
+}
+
+function selectIdleTrendHour(hour){
+  idleTrendHour=hour;
+  renderIdleTrend();
+}
+
+function idleTrendEventsForView(){
+  const byDay=idleView==="day";
+  const day=byDay?idleResult.daily.find(row=>row.date===$("idleDay").value):null;
+  const matchesDay=event=>!byDay||event.scheduleDate===day?.date;
+  return [
+    ...idleResult.falseEvents.filter(matchesDay).map(event=>({
+      ...event,
+      trendStatus:event.reviewDecision==="confirmed"?"confirmed":"auto"
+    })),
+    ...idleResult.excludedEvents.filter(matchesDay).map(event=>({...event,trendStatus:"excluded"}))
+  ];
+}
+
+function idleTrendEventsForFilters(){
+  const selectedDevice=$("idleTrendDevice").value;
+  const selectedStatus=$("idleTrendStatus").value;
+  return idleTrendEventsForView().filter(event=>
+    (!selectedDevice||event.deviceId===selectedDevice)&&
+    (selectedStatus==="all"||event.trendStatus===selectedStatus)
+  );
+}
+
+function renderIdleTrend(){
+  if(!idleResult)return;
+  const events=idleTrendEventsForView();
+  const allTrendEvents=[
+    ...(idleResult.falseEvents||[]).map(event=>({
+      ...event,
+      trendStatus:event.reviewDecision==="confirmed"?"confirmed":"auto"
+    })),
+    ...(idleResult.excludedEvents||[]).map(event=>({...event,trendStatus:"excluded"}))
+  ];
+  const deviceSelect=$("idleTrendDevice");
+  const previousDevice=deviceSelect.value;
+  const devices=[...new Map(allTrendEvents.map(event=>[event.deviceId,event.device])).entries()]
+    .sort((a,b)=>a[1].localeCompare(b[1],"ko",{numeric:true}));
+  deviceSelect.innerHTML='<option value="">전체 기기</option>'+devices.map(([id,name])=>
+    `<option value="${esc(id)}">${esc(name)}</option>`
+  ).join("");
+  deviceSelect.value=devices.some(([id])=>id===previousDevice)?previousDevice:"";
+
+  const filtered=idleTrendEventsForFilters();
+  const counts=Array.from({length:24},()=>({auto:0,confirmed:0,excluded:0}));
+  for(const event of filtered){
+    const hour=Number(String(event.time||"").slice(11,13));
+    if(Number.isInteger(hour)&&hour>=0&&hour<24)counts[hour][event.trendStatus]++;
+  }
+  const maxCount=Math.max(1,...counts.map(count=>count.auto+count.confirmed+count.excluded));
+  $("idleTrendHours").innerHTML=counts.map((count,hour)=>{
+    const total=count.auto+count.confirmed+count.excluded;
+    const height=total?Math.max(3,Math.round(total/maxCount*96)):0;
+    const segments=[
+      ["auto",count.auto,"자동 오탐"],
+      ["confirmed",count.confirmed,"오탐 확정"],
+      ["excluded",count.excluded,"오탐 제외"]
+    ].filter(([,value])=>value).map(([name,value])=>
+      `<span class="idle-hour-${name}" style="flex:${value}" aria-hidden="true"></span>`
+    ).join("");
+    const label=`${String(hour).padStart(2,"0")}시`;
+    const detail=`자동 오탐 ${count.auto}건, 오탐 확정 ${count.confirmed}건, 오탐 제외 ${count.excluded}건`;
+    return `<button type="button" class="idle-hour-bar" data-hour="${String(hour).padStart(2,"0")}"
+      aria-label="${label}: ${detail}" aria-pressed="${idleTrendHour===String(hour).padStart(2,"0")}">
+      <span class="idle-hour-count">${total||""}</span>
+      <span class="idle-hour-track">${total
+        ? `<span class="idle-hour-stack" style="height:${height}px">${segments}</span>`
+        : ""}</span>
+      <span class="idle-hour-label">${String(hour).padStart(2,"0")}</span>
+    </button>`;
+  }).join("");
+
+  const selectedDevice=deviceSelect.value;
+  const presenceByDate=idleResult.presenceDetectionsByDate||{};
+  const dayFalseByHour=Array.from({length:24},()=>new Map());
+  const periodFalseByHour=Array.from({length:24},()=>new Map());
+  const periodFalseByDevice=new Map();
+  for(const event of allTrendEvents){
+    if(event.trendStatus==="excluded"||(selectedDevice&&event.deviceId!==selectedDevice))continue;
+    const occurrenceDate=String(event.time||"").slice(0,10);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(occurrenceDate))continue;
+    const hour=Number(String(event.time||"").slice(11,13));
+    if(!Number.isInteger(hour)||hour<0||hour>=24)continue;
+    const periodCount=periodFalseByHour[hour].get(event.deviceId)||{count:0,name:event.device};
+    periodCount.count++;
+    periodFalseByHour[hour].set(event.deviceId,periodCount);
+    const totalPeriodCount=periodFalseByDevice.get(event.deviceId)||{count:0,name:event.device};
+    totalPeriodCount.count++;
+    periodFalseByDevice.set(event.deviceId,totalPeriodCount);
+    let dayCounts=dayFalseByHour[hour].get(occurrenceDate);
+    if(!dayCounts){
+      dayCounts=new Map();
+      dayFalseByHour[hour].set(occurrenceDate,dayCounts);
+    }
+    const dayCount=dayCounts.get(event.deviceId)||{count:0,name:event.device};
+    dayCount.count++;
+    dayCounts.set(event.deviceId,dayCount);
+  }
+  function presenceCountForDate(date,deviceId){
+    const deviceCounts=presenceByDate[date]||{};
+    return Number(deviceCounts[deviceId]||0);
+  }
+  function sumDeviceCounts(deviceCounts){
+    return [...deviceCounts.values()].reduce((total,row)=>total+row.count,0);
+  }
+  function falseRate(falseCount,presenceCount){
+    return presenceCount?`${(falseCount/presenceCount*100).toFixed(1)}%`:"—";
+  }
+  function dayLines(dayRows,field,format){
+    const lines=dayRows.map(row=>`<div>Day ${esc(row.date)}: ${format(row[field])}</div>`);
+    return lines.join("")||"<div>Day: —</div>";
+  }
+  const summaryRows=[];
+  for(let hour=0;hour<24;hour++){
+    const devicesByHour=[...periodFalseByHour[hour].entries()]
+      .sort(([,deviceA],[,deviceB])=>deviceA.name.localeCompare(deviceB.name,"ko",{numeric:true}));
+    for(const [deviceId,hourDevice] of devicesByHour){
+      const dayRows=[...dayFalseByHour[hour].entries()]
+        .sort(([dateA],[dateB])=>dateA.localeCompare(dateB))
+        .flatMap(([date,deviceCounts])=>{
+          const falseCount=deviceCounts.get(deviceId);
+          if(!falseCount)return [];
+          const presenceCount=presenceCountForDate(date,deviceId);
+          return [{
+            date,
+            falseCount:falseCount.count,
+            presenceCount,
+            falseRate:falseRate(falseCount.count,presenceCount),
+          }];
+        });
+      const periodDevice=periodFalseByDevice.get(deviceId)||hourDevice;
+      const periodFalse=periodDevice.count;
+      const periodPresence=Object.keys(presenceByDate).reduce(
+        (total,date)=>total+presenceCountForDate(date,deviceId),0
+      );
+      const periodRate=falseRate(periodFalse,periodPresence);
+      const nextHour=(hour+1)%24;
+      summaryRows.push(`<tr><td>${String(hour).padStart(2,"0")}~${String(nextHour).padStart(2,"0")}시</td>
+        <td>${dayLines(dayRows,"falseCount",value=>`${value}건`)}<div>기간 누적: ${periodFalse}건</div></td>
+        <td>${dayLines(dayRows,"presenceCount",value=>`${value}건`)}<div>기간 누적: ${periodPresence}건</div></td>
+        <td>${dayLines(dayRows,"falseRate",value=>value)}<div>기간 누적: ${periodRate}</div></td>
+        <td>${esc(periodDevice.name)}</td></tr>`);
+    }
+  }
+  $("idleTrendSummaryRows").innerHTML=summaryRows.join("")||
+    '<tr><td colspan="5" style="text-align:center">오탐 발생 시간대가 없습니다.</td></tr>';
+
+  const samples=filtered.filter(event=>!idleTrendHour||String(event.time||"").slice(11,13)===idleTrendHour)
+    .sort((a,b)=>b.time.localeCompare(a.time));
+  const decisionLabels={auto:"자동 오탐",confirmed:"오탐 확정",excluded:"오탐 제외"};
+  $("idleTrendTotal").textContent=`오탐 ${events.length-events.filter(event=>event.trendStatus==="excluded").length}건 · 제외 ${events.filter(event=>event.trendStatus==="excluded").length}건`;
+  $("idleTrendCaseCount").textContent=`${idleTrendHour?`${idleTrendHour}시 · `:""}발생 사례 ${samples.length}건`;
+  $("idleTrendRows").innerHTML=samples.map(event=>
+    `<tr><td>${esc(event.time)}</td><td>${esc(event.device)}</td><td>${esc(event.capability||"—")}</td>
+      <td>${esc(event.attribute||"—")}</td><td>${esc(event.value||"—")}</td>
+      <td><span class="idle-trend-status ${event.trendStatus}">${decisionLabels[event.trendStatus]}</span></td>
+      <td>${esc(event.judgmentReason||"—")}</td></tr>`
+  ).join("")||'<tr><td colspan="7" style="text-align:center">선택한 조건의 오탐 사례가 없습니다.</td></tr>';
+}
+
+function exportIdleTrendCsv(){
+  if(!idleResult)return;
+  const decisionLabels={auto:"자동 오탐",confirmed:"오탐 확정",excluded:"오탐 제외"};
+  const samples=idleTrendEventsForFilters()
+    .filter(event=>!idleTrendHour||String(event.time||"").slice(11,13)===idleTrendHour)
+    .sort((a,b)=>b.time.localeCompare(a.time));
+  const quoteCsv=value=>`"${String(value??"").replaceAll('"','""')}"`;
+  const rows=[
+    ["발생 시각","Device","Capability","Attribute","Value","판정","판정 근거"],
+    ...samples.map(event=>[
+      event.time,event.device,event.capability,event.attribute,event.value,
+      decisionLabels[event.trendStatus],event.judgmentReason
+    ])
+  ];
+  const csv="\uFEFF"+rows.map(row=>row.map(quoteCsv).join(",")).join("\r\n");
+  const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
+  const link=document.createElement("a");
+  link.href=url;
+  link.download="idle_false_alarm_trend.csv";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),0);
 }
 
 async function analyzeIdle(){
@@ -6992,9 +9209,10 @@ function setupRawFilters(r){
     sel.value=r.devices[0].deviceId;
   }
 
-  $("rawCount").textContent=`전체 ${r.rawEventCount||0}건 · Device상한 ${r.limitPerDevice||5000}`;
+  $("rawCount").textContent=`전체 ${r.rawEventCount||0}건 · Device상한 ${r.limitPerDevice||DEFAULT_DEVICE_LIMIT}`;
   updateRawTypeButton();
   lastReportResult=r;
+  updateDeviceLimitUsage(r);
   document.querySelectorAll("[data-export]").forEach(link=>{
     link.href=link.dataset.export+"?"+new URLSearchParams({jobId:r.jobId});
   });
@@ -7105,6 +9323,7 @@ let rows="";
 $("dailyRows").innerHTML=rows||'<tr><td colspan="10" style="text-align:center">데이터 없음</td></tr>';
 $("deviceTableRange").textContent=`${r.startDate} ~ ${r.endDate}`;
 setupRawFilters(r);
+void loadPresenceTimeline(r);
 resetIdleAnalysisForReport(r);
 watchCameraPreparation(r)}
 async function startReport(){
@@ -7115,6 +9334,7 @@ async function startReport(){
   }
 
   saveDashboardView();
+  updateDeviceLimitUsage(null);
 
   const seq=++reportUiSeq;
   const requestedRoom=selectedRoomId;
@@ -7131,7 +9351,7 @@ async function startReport(){
       room:requestedRoom,
       start:$("start").value,
       end:$("end").value,
-      limit:$("limit").value||"1000"
+      limit:$("limit").value||String(DEFAULT_DEVICE_LIMIT)
     });
 
     const j=await getJSON("/api/report/start?"+p);
@@ -7172,10 +9392,13 @@ async function poll(id,seq,requestedRoom,requestedName,failCount=0){
       const modeText={
         full:"전체 조회",
         incremental:"증분 조회",
+        archive:"보관 이력 조회",
         cache:"캐시 재집계"
       }[j.result.queryMode]||"조회";
 
-      msg(`조회 완료 · ${modeText} · ${j.result.queryDetail||""} · ${j.result.devices.length}개 장치`,"info");
+      const summary=`조회 완료 · ${modeText} · ${j.result.queryDetail||""} · ${j.result.devices.length}개 장치`;
+      const warning=j.result.warning;
+      msg(warning?`${summary} · ${warning}`:summary,warning?"warn":"info");
       return;
     }
 
@@ -7232,6 +9455,8 @@ async function restoreAfterBrowserRefresh(){
   $("idleRangeEnd").value=String(saved.idleRangeEnd||"").slice(0,10);
   $("idleDailyStart").value=saved.idleDailyStart||previousDailyStart||"19:00";
   $("idleDailyEnd").value=saved.idleDailyEnd||previousDailyEnd||"07:00";
+  $("idleApplyWeekends").checked=saved.idleApplyWeekends===true;
+  $("idleApplyHolidays").checked=saved.idleApplyHolidays===true;
   idleView=saved.idleView==="day"?"day":"period";
   updateIdleForm(false);
 
@@ -7277,11 +9502,12 @@ async function restoreAfterBrowserRefresh(){
       const report=cached?.result;
       if(cached?.status==="done"&&cached.snapshotAvailable&&report?.selectedRoomId===selectedRoomId&&
           report?.selectedLocationId===loc.value&&report.startDate===$("start").value&&
-          report.limitPerDevice===Number($("limit").value||1000)&&report.endDate<=$("end").value){
+          report.limitPerDevice===Number($("limit").value||DEFAULT_DEVICE_LIMIT)&&report.endDate<=$("end").value){
         render({...report,jobId:saved.reportJobId,cameraPreparation:cached.cameraPreparation});
         saveDashboardView();
         if(report.endDate===$("end").value){
-          msg("조회 완료 · 이전에 완료된 리포트를 복원했습니다.","info");
+          const summary="조회 완료 · 이전에 완료된 리포트를 복원했습니다.";
+          msg(report.warning?`${summary} · ${report.warning}`:summary,report.warning?"warn":"info");
           return;
         }
       }
@@ -7304,13 +9530,15 @@ async function heartbeat(){
   }
 }
 status();
+setupPresenceTimeline();
 
 ["start","end"].forEach(id=>{
   const el=$(id);
-  if(el)el.addEventListener("change",updateTestPeriod);
+  if(el)el.addEventListener("change",()=>{updateTestPeriod();updateDeviceLimitUsage(lastReportResult);});
 });
 
 ["start","limit"].forEach(id=>$(id).addEventListener("change",saveDashboardView));
+$("limit").addEventListener("change",()=>updateDeviceLimitUsage(lastReportResult));
 idleFormFields.forEach(id=>$(id).addEventListener("change",updateIdleForm));
 $("idleSummarySensorOptions").addEventListener("change",()=>changeIdleSummarySelection());
 $("idleSummarySelectAll").addEventListener("click",()=>changeIdleSummarySelection("all"));
@@ -7341,6 +9569,10 @@ $("idleDayRows").addEventListener("click",event=>{
   const button=event.target.closest("button[data-idle-day]");
   if(button)showIdleView("day",button.dataset.idleDay);
 });
+$("idleTrendHours").addEventListener("click",event=>{
+  const button=event.target.closest("button[data-hour]");
+  if(button)selectIdleTrendHour(button.dataset.hour);
+});
 $("idleDeviceRows").addEventListener("click",event=>{
   const current=event.target.closest("button[data-idle-false]");
   if(current){showIdleFalseDevice(current.dataset.idleFalse);return;}
@@ -7369,6 +9601,8 @@ class Handler(BaseHTTPRequestHandler):
             daily_start=q.get("dailyStart", ["19:00"])[0],
             daily_end=q.get("dailyEnd", ["07:00"])[0],
             day=q.get("analysisDay", [""])[0],
+            apply_weekends=q.get("applyWeekends", ["0"])[0] == "1",
+            apply_holidays=q.get("applyHolidays", ["0"])[0] == "1",
         )
 
     @staticmethod
@@ -7406,7 +9640,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
 
     def send_json(self, obj: Any, code: int = 200):
@@ -7416,12 +9650,22 @@ class Handler(BaseHTTPRequestHandler):
             "application/json; charset=utf-8",
         )
 
+    def _check_timeline_connection(self) -> None:
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable or self.connection.recv(1, socket.MSG_PEEK):
+                return
+        except OSError:
+            pass
+        raise ConnectionAbortedError("실시간 측정을 중지했습니다.")
+
     def do_GET(self):
         p = urlparse(self.path)
         q = parse_qs(p.query)
         try:
             if p.path == "/":
-                return self.send_bytes(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                page = PAGE.replace("__APP_TITLE__", html.escape(APP_TITLE)).replace("__APP_VERSION__", APP_VERSION)
+                return self.send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
             if p.path == "/api/status":
                 return self.send_json(STATE.status())
 
@@ -7533,6 +9777,25 @@ class Handler(BaseHTTPRequestHandler):
                     *self._schedule_args(q),
                 ))
 
+            if p.path == "/api/presence-timeline":
+                job_id = q.get("jobId", [""])[0]
+                if not job_id:
+                    raise DashboardError("먼저 리포트를 조회하세요.")
+                after = q.get("after", [""])[0]
+                if after and not after.isdecimal():
+                    raise DashboardError("실시간 조회 시각 형식이 올바르지 않습니다.")
+                try:
+                    result = STATE.presence_timeline(
+                        job_id, int(after) if after else None, q.get("deviceId", [""])[0],
+                        status=q.get("mode", [""])[0] == "status",
+                        check_connection=self._check_timeline_connection,
+                        recording_id=q.get("recordingId", [""])[0],
+                        device_ids=q.get("deviceIds"),
+                    )
+                except ConnectionAbortedError:
+                    return
+                return self.send_json(result)
+
             if p.path == "/api/raw":
                 device_id = q.get("deviceId", ["__ALL__"])[0]
                 mode = q.get("mode", ["all"])[0]
@@ -7630,10 +9893,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         p = urlparse(self.path)
         try:
+            if p.path == "/api/presence-timeline/recording":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if self.headers.get_content_type() != "application/json" or not 0 < length <= 1024:
+                        raise ValueError("invalid request")
+                    obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if not isinstance(obj, dict):
+                        raise ValueError("invalid object")
+                    job_id, device_id = obj.get("jobId"), obj.get("deviceId", "")
+                    if not isinstance(job_id, str) or not isinstance(device_id, str):
+                        raise ValueError("invalid identifiers")
+                    device_ids = obj.get("deviceIds")
+                    if "deviceIds" in obj and (not isinstance(device_ids, list)
+                            or not all(isinstance(item, str) and item for item in device_ids)):
+                        raise ValueError("invalid device list")
+                except ValueError as e:
+                    raise DashboardError("실시간 측정 요청 형식이 올바르지 않습니다.") from e
+                return self.send_json(STATE.start_timeline_recording(job_id, device_id, device_ids))
+
             if p.path == "/api/idle-event-review":
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= 4096:
+                    if not 0 < length <= 8192:
                         raise ValueError("invalid length")
                     obj = json.loads(self.rfile.read(length).decode("utf-8"))
                 except ValueError as e:
@@ -7726,11 +10008,13 @@ def main():
     if not a.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
+    STATE.start_raw_archive_scheduler()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        STATE.raw_archive_scheduler_stop.set()
         srv.server_close()
 
 

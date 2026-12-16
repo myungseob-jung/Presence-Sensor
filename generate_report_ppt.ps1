@@ -97,6 +97,7 @@ function DurationText([double]$seconds) {
 }
 
 $data = Get-Content -LiteralPath $JsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$reportTitle = if ($data.meta.title) { [string]$data.meta.title } else { "SmartThings 재실 센서 모니터" }
 $ppt = $null
 $pres = $null
 
@@ -121,7 +122,7 @@ try {
       if($shape.HasTextFrame -and $shape.TextFrame.HasText){
         $txt=$shape.TextFrame.TextRange.Text
         if($txt -like "*Presence Sensor HW설계 검토*"){
-          $shape.TextFrame.TextRange.Text="SmartThings 센싱 리포트`r오탐 / Report Count 분석"
+          $shape.TextFrame.TextRange.Text="${reportTitle}`r오탐 / Report Count 분석"
           Set-TextStyle $shape "Malgun Gothic" 24 $true $C_TEXT 2
         } elseif($txt -like "*2026-11-05*"){
           $shape.TextFrame.TextRange.Text=($data.meta.generatedDate+"`r"+$data.meta.location+" / "+$data.meta.room)
@@ -132,7 +133,7 @@ try {
   }
 
   # ----- Slide 2 : Summary -----
-  $s=Add-BaseSlide $pres "SmartThings 센싱 리포트 : Summary" "Page 2"
+  $s=Add-BaseSlide $pres "${reportTitle} : Summary" "Page 2"
   Add-Text $s 50 52 860 22 ("현재 : "+$data.meta.currentStart+" ~ "+$data.meta.currentEnd+
     "   |   비교 : "+$data.meta.previousStart+" ~ "+$data.meta.previousEnd+
     "   |   기준 : "+$data.meta.comparisonRule) 9.5 $false $C_SUB 1 | Out-Null
