@@ -19,8 +19,7 @@ import sys
 import tempfile
 import threading
 import time
-from copy import copy
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 import traceback
 import uuid
 import webbrowser
@@ -39,7 +38,7 @@ from zoneinfo import ZoneInfo
 import holidays
 
 APP_TITLE = "SmartThings 재실 센서 모니터"
-APP_VERSION = "0.1.40"
+APP_VERSION = "0.1.41"
 DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
 LIVE_HISTORY_RETENTION = timedelta(days=7)
@@ -437,13 +436,25 @@ class AutomaticEntryWindow:
     scope_end: datetime
 
 
+@dataclass
+class ReportSession:
+    jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_report: ReportSnapshot | None = None
+    report_generation: int = 0
+    timeline_recordings: dict[str, TimelineRecording] = field(default_factory=dict)
+
+    def running(self) -> bool:
+        return any(job["status"] in ("queued", "running") and not job.get("superseded")
+                   for job in self.jobs.values())
+
+
 class State:
     def __init__(self, demo: bool = False):
         self.demo = demo
         self.cli = None if demo else find_cli()
         self.version = "DEMO" if demo else ""
         self.inventory: dict[str, Any] | None = None
-        self.active_report: ReportSnapshot | None = None
+        self.local_session = ReportSession()
         self.history_cache: dict[tuple, dict[str, Any]] = {}
         self.comparison_history_cache: dict[tuple, dict[str, Any]] = {}
         self.camera_backfill_cache: dict[tuple[str, datetime], tuple[datetime, list[dict[str, Any]]]] = {}
@@ -451,10 +462,8 @@ class State:
         self.camera_preparations: dict[tuple[str, datetime, datetime], dict[str, str]] = {}
         self.timeline_status_lock = threading.Lock()
         self.timeline_status_cache: dict[tuple[str, ...], tuple[float, int, list[dict[str, Any]]]] = {}
-        self.timeline_recordings: dict[str, TimelineRecording] = {}
-        self.jobs: dict[str, dict[str, Any]] = {}
-        self.report_generation = 0
-        self.lan_views = {}
+        self.lan_views: dict[str, tuple[float, ReportSession]] = {}
+        self.interactive_requests = 0
         self.room_report_cache: dict[tuple, ReportSnapshot] = {}
         self.device_caps_cache: dict[str, set[str]] = {}
         # Device Health cache. Report event count와 현재 연결상태는 별도 관리.
@@ -626,17 +635,15 @@ class State:
             for _, view in self.lan_views.values():
                 view.report_generation += 1
             self.lan_views.clear()
-            self.active_report = None
-            self.report_generation += 1
+            self.local_session.report_generation += 1
+            self.local_session = ReportSession()
             # In-flight lookups hold the old history caches after the session ends.
             self.history_cache = {}
             self.comparison_history_cache = {}
             self.camera_backfill_cache = {}
             self.camera_preparations = {}
             self.timeline_status_cache = {}
-            self.timeline_recordings.clear()
             self.room_report_cache.clear()
-            self.jobs.clear()
             self.device_caps_cache.clear()
             self.device_health_cache.clear()
             if clear_saved_history and not self.demo and HISTORY_REFRESH_DB.exists():
@@ -890,6 +897,7 @@ class State:
         max_retries: int = 8,
         *,
         timeout: int = 240,
+        background: bool = False,
         check_connection=None,
         retry_progress=None,
     ) -> list[dict[str, Any]]:
@@ -910,6 +918,8 @@ class State:
         limit = max(1, min(int(limit), 1500))
 
         for attempt in range(max_retries):
+            if background:
+                self._yield_to_reports(check_connection)
             with self.api_lock:
                 if check_connection:
                     check_connection()
@@ -1349,6 +1359,8 @@ class State:
                 stored = stored_days.get(directory)
                 if stored is None or stored.legacy or stored.events != merged:
                     self._write_raw_archive_day_file(directory / filename, event_date, merged)
+                    with self.lock:
+                        self.archive_revision += 1
                 with self.lock:
                     if RAW_CSV_DIR is None:
                         self.raw_archive_last_storage = "local"
@@ -1562,9 +1574,18 @@ class State:
         )
         return merged, restored
 
-    def _report_query_running(self) -> bool:
-        return any(job.get("status") in ("queued", "running") and not job.get("superseded")
-                   for job in self.jobs.values())
+    def _yield_to_reports(self, check_session) -> None:
+        # Wait between pages, never while holding api_lock. Allow one page
+        # after a bounded wait even if interactive work is continuous.
+        deadline = time.monotonic() + 30
+        while True:
+            check_session()
+            with self.lock:
+                busy = (self.interactive_requests or self.local_session.running()
+                        or any(session.running() for _, session in self.lan_views.values()))
+            if not busy or time.monotonic() >= deadline:
+                return
+            self.raw_archive_scheduler_stop.wait(0.2)
 
     def _capture_raw_history(self, now: datetime | None = None) -> None:
         end = now or datetime.now(KST)
@@ -1597,14 +1618,14 @@ class State:
                     check_session()
                     batch = self.fetch_device_histories(
                         [device], start, cursor, per_device_limit=MAX_DEVICE_HISTORY,
-                        first_page_limit=300, page_options={"check_connection": check_session},
+                        first_page_limit=300, page_options={"check_connection": check_session, "background": True},
                     )[device_id]
                     events.extend(batch)
                     if len(batch) < MAX_DEVICE_HISTORY:
                         break
                     # Continue beyond the interactive report's size limit.
-                    oldest = min(evt_time(event) for event in batch)
-                    if oldest >= cursor:
+                    oldest = min((dt for event in batch if (dt := evt_time(event)) is not None), default=None)
+                    if oldest is None or oldest >= cursor:
                         raise DashboardError("Raw CSV 이력 조회 시각이 갱신되지 않았습니다.")
                     cursor = oldest
                 collected[device_id] = events
@@ -1616,13 +1637,9 @@ class State:
 
         with self.raw_archive_lock:
             check_session()
-            saved = self._save_raw_history(collected, earliest, end)
+            self._save_raw_history(collected, earliest, end)
         with self.lock:
             check_session()
-            if saved:
-                self.archive_revision += 1
-                for _, view in self.lan_views.values():
-                    view.archive_revision = self.archive_revision
             self.archive_cursors.update(dict.fromkeys(collected, end))
             self.archive_status = (
                 f"자동 수집 {end:%m-%d %H:%M} · {len(collected)}/{len(devices)}대"
@@ -2213,15 +2230,18 @@ class State:
                 query_detail += " · 최근 7일 이전은 Raw CSV 조회"
 
         raw_archive_restored_count = 0
+        revision = self.archive_revision
         cli_counts = {} if warning else {key: len(rows) for key, rows in data.items()}
         if warning:
             data = {key: self._trim_device_events(rows, len(rows)) for key, rows in data.items()}
             raw_archive_restored_count = sum(map(len, data.values()))
         elif not self.demo:
             try:
-                data, raw_archive_restored_count = self._archive_and_merge_history(
-                    data, start, end, limit, missing_days=missing_days
-                )
+                with self.raw_archive_lock:
+                    data, raw_archive_restored_count = self._archive_and_merge_history(
+                        data, start, end, limit, missing_days=missing_days
+                    )
+                    revision = self.archive_revision
             except (DashboardError, OSError) as e:
                 log_error("raw history archive", e)
                 warning = "Raw CSV 보관·복원에 실패해 보관 이력을 포함하지 못했습니다."
@@ -2251,7 +2271,8 @@ class State:
             first, last = covered_dates[0], covered_dates[-1]
             effective_start = max(start, datetime.combine(first, datetime.min.time(), KST))
             if effective_start < archive_end < end and first == archive_end.date():
-                if not any(evt_time(e) < archive_end for rows in data.values() for e in rows):
+                if not any((dt := evt_time(e)) is not None and dt < archive_end
+                           for rows in data.values() for e in rows):
                     effective_start = archive_end
             effective_end = min(end, datetime.combine(last + timedelta(days=1), datetime.min.time(), KST))
             if effective_start != start or effective_end != end:
@@ -2447,7 +2468,7 @@ class State:
         # Comparison uses event counts. Health comes from the current report.
         if not comparison and query_mode != "archive":
             self.attach_health_to_report(report, force=False)
-        return ReportSnapshot(report, raw_rows, data, self.archive_revision)
+        return ReportSnapshot(report, raw_rows, data, revision)
 
     @staticmethod
     def _room_report_cache_key(
@@ -2473,12 +2494,15 @@ class State:
         )
         with self.lock:
             snapshot = self.room_report_cache.pop(key, None)
+            if snapshot is not None and snapshot.archive_revision != self.archive_revision:
+                snapshot = None
             if snapshot is not None:
                 self.room_report_cache[key] = snapshot
             else:
                 # Analysis and export use the effective range from the report.
                 for other, candidate in reversed(self.room_report_cache.items()):
-                    if (other[:2] == key[:2] and other[-1] == key[-1]
+                    if (candidate.archive_revision == self.archive_revision
+                            and other[:2] == key[:2] and other[-1] == key[-1]
                             and candidate.report["startDate"] == start_s
                             and candidate.report["endDate"] == end_s):
                         return candidate
@@ -2516,14 +2540,12 @@ class State:
             snapshot = self._get_room_report_cache(location_id, room_id, start_s, end_s, limit)
             if snapshot is not None:
                 return snapshot.history
-            key = (location_id, room_id, tuple(sorted(did(d) for d in devices)), limit)
-            cached = self.history_cache.get(key)
-
-        if not cached:
-            raise DashboardError("현재 Room의 조회 History cache가 없습니다. 먼저 리포트 조회를 완료하세요.")
-        if not cached["start"] <= start < end <= cached["end"]:
-            raise DashboardError("현재 cache가 리포트 시작/종료 범위를 모두 포함하지 않습니다. 리포트를 다시 조회하세요.")
-        return self._history_range_view(cached["data"], start, end, limit)
+        # A CLI-only history cache cannot represent newly archived dates.
+        with self.raw_archive_lock:
+            data = self._load_raw_history({did(d) for d in devices}, start, end)
+        if not any(data.values()):
+            raise DashboardError("최신 조회 이력이 없습니다. 리포트를 다시 조회하세요.")
+        return {key: self._trim_device_events(rows, len(rows)) for key, rows in data.items()}
 
     def _prepare_report_camera(self, snapshot: ReportSnapshot, job: dict[str, Any]) -> None:
         """Schedule camera history recovery with self.lock held."""
@@ -2575,41 +2597,45 @@ class State:
         start_s: str,
         end_s: str,
         limit: int,
+        *, session: ReportSession | None = None,
     ) -> str:
+        session = session or self.local_session
         job_id = uuid.uuid4().hex[:12]
-        cache_key = self._room_report_cache_key(location_id, room_id, start_s, end_s, limit)
 
         with self.lock:
+            for old_id in list(session.jobs)[:-9]:
+                if session.jobs[old_id]["status"] not in ("queued", "running"):
+                    del session.jobs[old_id]
             cached = self._get_room_report_cache(location_id, room_id, start_s, end_s, limit)
-            self.report_generation += 1
-            generation = self.report_generation
+            session.report_generation += 1
+            generation = session.report_generation
 
-            for old_job in self.jobs.values():
+            for old_job in session.jobs.values():
                 if old_job.get("status") in ("queued", "running"):
                     old_job["superseded"] = True
                     old_job["message"] = "새 Room 선택으로 이전 조회 중단"
 
             if (cached is not None and cached.archive_revision == self.archive_revision
                     and not cached.report.get("warning")):
-                self.active_report = cached
+                session.active_report = cached
                 result = dict(cached.report)
                 result["queryMode"] = "cache"
                 result["queryDetail"] = "동일 Room/조회범위 결과 캐시 즉시 재사용"
-                self.jobs[job_id] = {
+                session.jobs[job_id] = {
                     "status": "done",
                     "done": len(result["devices"]),
                     "total": len(result["devices"]),
                     "message": "Room 캐시 즉시 표시",
                     "result": result,
-                    "_reportKey": cache_key,
+                    "_snapshot": cached,
                     "error": None,
                     "generation": generation,
                     "superseded": False,
                 }
-                self._prepare_report_camera(cached, self.jobs[job_id])
+                self._prepare_report_camera(cached, session.jobs[job_id])
                 return job_id
 
-            self.jobs[job_id] = {
+            session.jobs[job_id] = {
                 "status": "queued",
                 "done": 0,
                 "total": 0,
@@ -2622,13 +2648,13 @@ class State:
 
         def ensure_current() -> None:
             with self.lock:
-                if generation != self.report_generation:
+                if generation != session.report_generation:
                     raise DashboardError("SUPERSEDED")
 
         def progress(done: int, total: int, message: str) -> None:
             with self.lock:
                 ensure_current()
-                self.jobs[job_id].update({
+                session.jobs[job_id].update({
                     "status": "running",
                     "done": done,
                     "total": total,
@@ -2652,22 +2678,22 @@ class State:
                 with self.lock:
                     ensure_current()
                     self._put_room_report_cache(location_id, room_id, start_s, end_s, limit, snapshot)
-                    self.active_report = snapshot
+                    session.active_report = snapshot
                     result = snapshot.report
-                    self.jobs[job_id].update({
+                    session.jobs[job_id].update({
                         "status": "done",
                         "done": len(result["devices"]),
                         "total": len(result["devices"]),
                         "message": "완료",
                         "result": result,
-                        "_reportKey": cache_key,
+                        "_snapshot": snapshot,
                     })
-                    self._prepare_report_camera(snapshot, self.jobs[job_id])
+                    self._prepare_report_camera(snapshot, session.jobs[job_id])
 
             except Exception as e:
                 if str(e) == "SUPERSEDED":
                     with self.lock:
-                        job = self.jobs.get(job_id)
+                        job = session.jobs.get(job_id)
                         if job:
                             job.update({
                                 "status": "superseded",
@@ -2678,7 +2704,7 @@ class State:
 
                 log_error("report job", e)
                 with self.lock:
-                    job = self.jobs.get(job_id)
+                    job = session.jobs.get(job_id)
                     if job:
                         job.update({
                             "status": "error",
@@ -4071,29 +4097,27 @@ class State:
             "devices": devices,
         }
 
-    def job_status(self, job_id: str, *, preparation_only: bool = False) -> dict[str, Any]:
+    def job_status(self, job_id: str, *, preparation_only: bool = False,
+                   session: ReportSession | None = None) -> dict[str, Any]:
         with self.lock:
-            job = self.jobs.get(job_id)
+            job = (session or self.local_session).jobs.get(job_id)
             if not job:
                 raise DashboardError("조회 작업을 찾지 못했습니다.")
             preparation = job.get("_cameraPreparation", {}).get("status", "")
             if preparation_only:
                 return {"cameraPreparation": preparation}
             result = dict(job)
-            report_key = result.pop("_reportKey", None)
+            snapshot = result.pop("_snapshot", None)
             result.pop("_cameraPreparation", None)
             if result["status"] == "done":
-                result["snapshotAvailable"] = report_key in self.room_report_cache
+                result["snapshotAvailable"] = snapshot is not None
                 result["cameraPreparation"] = preparation
             return result
 
-    def _report_for_export(self, job_id: str) -> ReportSnapshot:
+    def _report_for_export(self, job_id: str, session: ReportSession | None = None) -> ReportSnapshot:
+        session = session or self.local_session
         with self.lock:
-            if job_id:
-                key = self.jobs.get(job_id, {}).get("_reportKey")
-                snapshot = self._get_room_report_cache(*key) if key else None
-            else:
-                snapshot = self.active_report
+            snapshot = session.jobs.get(job_id, {}).get("_snapshot") if job_id else session.active_report
         if snapshot is None:
             raise DashboardError("리포트 조회 결과를 찾을 수 없습니다. 리포트를 다시 조회하세요.")
         return snapshot
@@ -4124,9 +4148,9 @@ class State:
             raise DashboardError("네트워크 Raw CSV 폴더에 측정 파일을 만들 수 없습니다.") from e
 
         with self.lock:
-            self.timeline_recordings[recording_id] = TimelineRecording(path, started_at, job_id, scope)
-            if len(self.timeline_recordings) > ROOM_REPORT_CACHE_SIZE:
-                del self.timeline_recordings[next(iter(self.timeline_recordings))]
+            self.local_session.timeline_recordings[recording_id] = TimelineRecording(path, started_at, job_id, scope)
+            if len(self.local_session.timeline_recordings) > ROOM_REPORT_CACHE_SIZE:
+                del self.local_session.timeline_recordings[next(iter(self.local_session.timeline_recordings))]
         return {"recordingId": recording_id, "filename": path.name}
 
     def _append_timeline_recording(
@@ -4225,9 +4249,11 @@ class State:
 
     def presence_timeline(
         self, job_id: str, after_ms: int | None = None, device_id: str = "", *,
+        session: ReportSession | None = None,
         status: bool = False, check_connection=None, recording_id: str = "", device_ids: list[str] | None = None,
     ) -> dict[str, Any]:
-        snapshot = self._report_for_export(job_id)
+        session = session or self.local_session
+        snapshot = self._report_for_export(job_id, session)
         report = snapshot.report
         lanes, by_id = self._presence_timeline_lanes(snapshot)
         start_text = report["startDate"]
@@ -4248,9 +4274,9 @@ class State:
             if recording_id:
                 scope = tuple(sorted(lane["deviceId"] for lane in lanes))
                 with self.lock:
-                    recording = self.timeline_recordings.get(recording_id)
+                    recording = session.timeline_recordings.get(recording_id)
                     if recording and (recording.job_id, recording.device_ids) == (job_id, scope):
-                        self.timeline_recordings[recording_id] = self.timeline_recordings.pop(recording_id)
+                        session.timeline_recordings[recording_id] = session.timeline_recordings.pop(recording_id)
                     else:
                         return {"recordingError": "측정 기록을 찾을 수 없습니다. 측정을 다시 시작하세요."}
         if status:
@@ -4374,10 +4400,10 @@ class State:
         mode: str = "all",
         modes: list[str] | None = None,
         *,
-        job_id: str = "",
+        job_id: str = "", session: ReportSession | None = None,
     ) -> list[dict[str, Any]]:
         """현재 조회 결과의 Raw Event를 Device/항목별로 서버에서 직접 필터링."""
-        rows = self._report_for_export(job_id).raw_rows
+        rows = self._report_for_export(job_id, session).raw_rows
         if device_id and device_id != "__ALL__":
             rows = [x for x in rows if str(x.get("deviceId") or "") == device_id]
 
@@ -5500,6 +5526,7 @@ class State:
         idle_end_s: str,
         *,
         idle_options: IdleAnalysisOptions | None = None,
+        save_local: bool = True,
     ) -> tuple[bytes, str]:
         payload = self._report_payload(
             location_id,
@@ -5855,8 +5882,10 @@ class State:
         date_stamp = datetime.now(KST).strftime("%Y%m%d")
 
         # 같은 날짜/같은 Room 기준으로 01, 02, 03... 순번 자동 증가.
-        REPORT_DIR.mkdir(parents=True, exist_ok=True)
         report_bytes = report_html.encode("utf-8")
+        if not save_local:
+            return report_bytes, f"SmartThings_Report_{safe_room}_{date_stamp}.html"
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
         seq = 1
         while True:
             filename = f"SmartThings_Report_{safe_room}_{date_stamp}_{seq:02d}.html"
@@ -5868,8 +5897,8 @@ class State:
             except FileExistsError:
                 seq += 1
 
-    def export_csv(self, job_id: str = "") -> bytes:
-        report = self._report_for_export(job_id).report
+    def export_csv(self, job_id: str = "", *, session: ReportSession | None = None) -> bytes:
+        report = self._report_for_export(job_id, session).report
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow([
@@ -5924,8 +5953,8 @@ class State:
 
         return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
-    def export_raw_csv(self, job_id: str = "") -> bytes:
-        snapshot = self._report_for_export(job_id)
+    def export_raw_csv(self, job_id: str = "", *, session: ReportSession | None = None) -> bytes:
+        snapshot = self._report_for_export(job_id, session)
 
         buf = io.StringIO()
         w = csv.writer(buf)
@@ -9791,33 +9820,37 @@ class Handler(BaseHTTPRequestHandler):
             pass
         raise ConnectionAbortedError("실시간 측정을 중지했습니다.")
 
-    def lan_view(self):
-        # Share the host's inventory, storage locks and caches. Keep each
-        # browser's cancellation generation, jobs and current report separate.
-        cookies = SimpleCookie(self.headers.get("Cookie", ""))
-        key = cookies["ps_view"].value if "ps_view" in cookies else ""
+    def lan_view(self, *, create: bool) -> ReportSession:
+        try:
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+            key = cookies["ps_view"].value if "ps_view" in cookies else ""
+        except CookieError:
+            key = ""
         now = time.monotonic()
         with STATE.lock:
             views = STATE.lan_views
-            for old, (seen, view) in list(views.items()):
-                if now - seen > 1800 and not view._report_query_running():
+            for old, (seen, session) in list(views.items()):
+                if now - seen > 1800 and not session.running():
                     del views[old]
             if key in views:
-                view = views[key][1]
+                session = views[key][1]
+            elif not create:
+                raise DashboardError("조회 세션이 만료되었습니다. 리포트를 다시 조회하세요.")
             else:
                 if len(views) >= 32:
                     raise DashboardError("사내망 조회 사용자가 많습니다. 잠시 후 다시 시도하세요.")
                 key = uuid.uuid4().hex
                 self.new_view = key
-                view = copy(STATE)
-                view.lan_views = {}
-                view.jobs = {}
-                view.active_report = None
-                view.timeline_recordings = {}
-                view._device_history_page = STATE._device_history_page
-            view.inventory = STATE.inventory
-            views[key] = (now, view)
-            return view
+                session = ReportSession()
+            views[key] = (now, session)
+            return session
+
+    @staticmethod
+    def _limit(q):
+        values = q.get("limit", [str(DEFAULT_LIMIT)])
+        if len(values) != 1 or not re.fullmatch(r"[0-9]{1,9}", values[0]):
+            raise DashboardError("장치별 조회 상한은 숫자로 입력하세요.")
+        return max(100, min(MAX_DEVICE_HISTORY, int(values[0])))
 
     def end_headers(self):
         if getattr(self, "new_view", None):
@@ -9828,6 +9861,9 @@ class Handler(BaseHTTPRequestHandler):
         p = urlparse(self.path)
         q = parse_qs(p.query)
         lan = self.headers.get("X-Presence-LAN") == "1"
+        state = STATE
+        session = None
+        interactive = False
         try:
             if lan:
                 if p.path in ("/api/connect", "/api/logout"):
@@ -9837,9 +9873,28 @@ class Handler(BaseHTTPRequestHandler):
                                            "archiveStatus": STATE.archive_status})
                 if p.path == "/api/health":
                     return self.send_json({"ok": True, "lan": True})
-            state = self.lan_view() if lan else STATE
-            if lan and state.inventory is None and p.path not in ("/", "/favicon.ico"):
+            if p.path == "/favicon.ico":
+                return self.send_bytes(204, b"", "image/x-icon")
+            if p.path not in {
+                "/", "/api/status", "/api/health", "/api/connect", "/api/logout",
+                "/api/report-extra", "/api/camera-config", "/api/camera-events",
+                "/api/inventory/current", "/api/report/start", "/api/report/job",
+                "/api/idle-analysis", "/api/idle-overview", "/api/idle-previous-history",
+                "/api/idle-schedule-analysis", "/api/idle-camera-auto-analysis",
+                "/api/presence-timeline", "/api/raw", "/api/report.html",
+                "/api/export.csv", "/api/export_raw.csv",
+            }:
+                return self.send_json({"error": "Not Found"}, 404)
+            limit = self._limit(q)
+            if lan and state.inventory is None and p.path != "/":
                 raise DashboardError("서버 PC에서 SmartThings에 연결한 뒤 서버 목록을 새로고침하세요.")
+            if lan and p.path in {"/api/report/job", "/api/presence-timeline", "/api/raw",
+                                  "/api/export.csv", "/api/export_raw.csv"}:
+                session = self.lan_view(create=False)
+            if p.path.startswith("/api/idle-") or p.path in {"/api/report.html", "/api/camera-events"}:
+                with state.lock:
+                    state.interactive_requests += 1
+                    interactive = True
             if p.path == "/":
                 # The reverse proxy overwrites the LAN header on every request.
                 page = PAGE.replace("__APP_TITLE__", html.escape(APP_TITLE)).replace("__APP_VERSION__", APP_VERSION)
@@ -9867,7 +9922,7 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
                     q.get("reportEnd", [""])[0],
-                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    limit,
                 ))
 
             if p.path == "/api/inventory/current":
@@ -9908,29 +9963,30 @@ class Handler(BaseHTTPRequestHandler):
                 now_local = now.strftime("%Y-%m-%dT%H:%M")
                 start = q.get("start", [today_start])[0]
                 end = q.get("end", [now_local])[0]
-                try:
-                    limit = int(q.get("limit", [str(DEFAULT_LIMIT)])[0])
-                except ValueError:
-                    limit = DEFAULT_LIMIT
                 if lan:
-                    limit = max(100, min(5000, limit))
+                    try:
+                        duration = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+                    except (ValueError, TypeError) as exc:
+                        raise DashboardError("조회 일시 형식이 올바르지 않습니다.") from exc
+                    if not timedelta(0) < duration <= timedelta(days=31):
+                        raise DashboardError("조회 기간은 0일 초과 31일 이하여야 합니다.")
                     with state.lock:
-                        for old_id in list(state.jobs)[:-9]:
-                            if state.jobs[old_id]["status"] not in ("queued", "running"):
-                                del state.jobs[old_id]
-                job_id = state.start_report_job(location_id, room_id, start, end, limit)
+                        if state.inventory is None or not state._select_devices(location_id, room_id)[0]:
+                            raise DashboardError("조회할 장치가 없습니다.")
+                        session = self.lan_view(create=True)
+                job_id = state.start_report_job(location_id, room_id, start, end, limit, session=session)
                 return self.send_json({"jobId": job_id})
             if p.path == "/api/report/job":
                 job_id = q.get("id", [""])[0]
                 preparation_only = q.get("preparation", [""])[0] == "1"
-                return self.send_json(state.job_status(job_id, preparation_only=preparation_only))
+                return self.send_json(state.job_status(job_id, preparation_only=preparation_only, session=session))
             if p.path == "/api/idle-analysis":
                 return self.send_json(state.analyze_idle_false_alarms(
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
                     q.get("reportEnd", [""])[0],
-                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    limit,
                     q.get("idleStart", [""])[0],
                     q.get("idleEnd", [""])[0],
                 ))
@@ -9941,7 +9997,7 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
                     q.get("reportEnd", [""])[0],
-                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    limit,
                     self._idle_options(q),
                 ))
 
@@ -9951,7 +10007,7 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
                     q.get("reportEnd", [""])[0],
-                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    limit,
                     self._idle_options(q),
                 ))
 
@@ -9961,7 +10017,7 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
                     q.get("reportEnd", [""])[0],
-                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    limit,
                     *self._schedule_args(q),
                 ))
 
@@ -9971,7 +10027,7 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("room", [""])[0],
                     q.get("reportStart", [""])[0],
                     q.get("reportEnd", [""])[0],
-                    int(q.get("limit", [str(DEFAULT_LIMIT)])[0]),
+                    limit,
                     *self._schedule_args(q),
                 ))
 
@@ -9980,12 +10036,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not job_id:
                     raise DashboardError("먼저 리포트를 조회하세요.")
                 after = q.get("after", [""])[0]
-                if after and not after.isdecimal():
+                if after and (len(after) > 15 or not after.isdecimal()):
                     raise DashboardError("실시간 조회 시각 형식이 올바르지 않습니다.")
                 try:
                     result = state.presence_timeline(
                         job_id, int(after) if after else None, q.get("deviceId", [""])[0],
-                        status=q.get("mode", [""])[0] == "status",
+                        session=session, status=q.get("mode", [""])[0] == "status",
                         check_connection=self._check_timeline_connection,
                         recording_id=q.get("recordingId", [""])[0],
                         device_ids=q.get("deviceIds"),
@@ -9999,7 +10055,7 @@ class Handler(BaseHTTPRequestHandler):
                 mode = q.get("mode", ["all"])[0]
                 modes_csv = q.get("modes", [""])[0]
                 modes = [x for x in modes_csv.split(",") if x]
-                rows = state.raw_rows_for_device(device_id, mode, modes, job_id=q.get("jobId", [""])[0])
+                rows = state.raw_rows_for_device(device_id, mode, modes, job_id=q.get("jobId", [""])[0], session=session)
                 return self.send_json({
                     "count": len(rows),
                     "rows": rows,
@@ -10012,10 +10068,6 @@ class Handler(BaseHTTPRequestHandler):
                 end_s = q.get("end", [""])[0]
                 idle_start_s = q.get("idleStart", [""])[0]
                 idle_end_s = q.get("idleEnd", [""])[0]
-                try:
-                    limit = int(q.get("limit", [str(DEFAULT_LIMIT)])[0])
-                except ValueError:
-                    limit = DEFAULT_LIMIT
 
                 data, filename = state.generate_report_html(
                     location_id,
@@ -10025,6 +10077,7 @@ class Handler(BaseHTTPRequestHandler):
                     limit,
                     idle_start_s,
                     idle_end_s,
+                    save_local=not lan,
                     idle_options=self._idle_options(q) if "idleMode" in q else None,
                 )
                 self.send_response(200)
@@ -10050,7 +10103,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if p.path == "/api/export.csv":
-                data = state.export_csv(q.get("jobId", [""])[0])
+                data = state.export_csv(q.get("jobId", [""])[0], session=session)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
                 self.send_header("Content-Disposition", 'attachment; filename="smartthings_sensor_report.csv"')
@@ -10064,7 +10117,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if p.path == "/api/export_raw.csv":
-                data = state.export_raw_csv(q.get("jobId", [""])[0])
+                data = state.export_raw_csv(q.get("jobId", [""])[0], session=session)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
                 self.send_header("Content-Disposition", 'attachment; filename="smartthings_raw_history.csv"')
@@ -10076,8 +10129,6 @@ class Handler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
                 return
-            if p.path == "/favicon.ico":
-                return self.send_bytes(204, b"", "image/x-icon")
             return self.send_json({"error": "Not Found"}, 404)
         except DashboardError as e:
             return self.send_json({"error": str(e)}, 400)
@@ -10089,6 +10140,10 @@ class Handler(BaseHTTPRequestHandler):
                 "error": f"예상하지 못한 오류: {e}",
                 "log": str(ERROR_LOG),
             }, 500)
+        finally:
+            if interactive:
+                with state.lock:
+                    state.interactive_requests -= 1
 
     def do_POST(self):
         if self.headers.get("X-Presence-LAN") == "1":

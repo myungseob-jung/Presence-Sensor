@@ -35,6 +35,7 @@ __pycache__/
 /.installer-cache/
 /dist/
 /.lan/
+/nginx/
 /runtime/
 /unins*.dat
 /unins*.exe

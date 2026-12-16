@@ -13,7 +13,7 @@ $manifest = Join-Path $dist 'installer-manifest.json'
 $watchLog = Join-Path $cache 'installer-watch.log'
 $appFiles = @(
     'smartthings_sensor_dashboard.py', 'dashboard_launcher.ps1',
-    'presence-lan.ps1', 'presence-nginx.conf',
+    'presence-lan.ps1', 'presence-nginx.conf', 'lan-config.example.json',
     'run_dashboard.bat', 'open_dashboard.bat', 'run_demo.bat',
     'run_dashboard_server_only.bat', 'start_dashboard_server.bat',
     'autostart_dashboard.cmd', 'run_dashboard_hidden.vbs', 'dashboard_watchdog.vbs',
@@ -118,6 +118,7 @@ function Invoke-InstallerBuild([string]$InputHash) {
         if (-not $sixMatch.Success -or $deps.six.file -notlike "six-$($sixMatch.Groups[1].Value)-*") {
             throw 'Update the six entry in installer\dependencies.json to match requirements.txt.'
         }
+        $nginxZip = Get-CachedDownload $deps.nginx
         $pythonZip = Get-CachedDownload $deps.python
         $tzdataWheel = Get-CachedDownload $deps.tzdata
         $holidaysWheel = Get-CachedDownload $deps.holidays
@@ -144,6 +145,12 @@ function Invoke-InstallerBuild([string]$InputHash) {
                 Copy-Item -LiteralPath $source -Destination $target
             }
         }
+        $nginxStage = Join-Path $stage 'proxy'
+        [IO.Compression.ZipFile]::ExtractToDirectory($nginxZip, $nginxStage)
+        $nginxRoot = Join-Path $nginxStage ([IO.Path]::GetFileNameWithoutExtension($deps.nginx.file))
+        $proxy = New-Item -ItemType Directory -Path (Join-Path $payload 'nginx')
+        Copy-Item -LiteralPath (Join-Path $nginxRoot 'nginx.exe') -Destination $proxy.FullName
+        Copy-Item -LiteralPath (Join-Path $nginxRoot 'docs') -Destination $proxy.FullName -Recurse
         [IO.Compression.ZipFile]::ExtractToDirectory($pythonZip, $runtime)
         [IO.Compression.ZipFile]::ExtractToDirectory($tzdataWheel, $sitePackages)
         [IO.Compression.ZipFile]::ExtractToDirectory($holidaysWheel, $sitePackages)

@@ -1,4 +1,9 @@
 {
+  "nginx": {
+    "file": "nginx-1.30.9.zip",
+    "url": "https://nginx.org/download/nginx-1.30.9.zip",
+    "sha256": "db2abd0f1a9fcee92a07ecaeb929a721fe40efe1171ea8cecb3317297791559a"
+  },
   "python": {
     "file": "python-3.13.14-embed-amd64.zip",
     "url": "https://www.python.org/ftp/python/3.13.14/python-3.13.14-embed-amd64.zip",

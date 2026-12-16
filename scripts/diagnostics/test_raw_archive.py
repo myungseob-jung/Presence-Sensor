@@ -33,13 +33,16 @@ def check_archive():
 
     state.fetch_device_histories = fetch
     state._capture_raw_history(end)
-    assert state.active_report is None
+    assert state.local_session.active_report is None
     assert state.archive_cursors == {first: end}
     failing.clear()
     later = end + timedelta(minutes=5)
     state._capture_raw_history(later)
     assert starts[first] == end - app.HISTORY_REFRESH_OVERLAP
     assert starts[second] == later - app.LIVE_HISTORY_RETENTION
+    revision = state.archive_revision
+    state._capture_raw_history(later)
+    assert state.archive_revision == revision > 0
     assert len(list(app.RAW_CSV_FALLBACK_DIR.glob("*.csv"))) >= 2
     loaded = app.State()._load_raw_history({first, second}, end - timedelta(days=2), later)
     assert [len(loaded[key]) for key in (first, second)] == [3, 3]
@@ -51,6 +54,42 @@ def check_archive():
     state._clear_session()
     state._capture_raw_history(later)
     assert not state.archive_cursors
+
+
+def check_paging_and_priority():
+    state = app.State()
+    state.inventory = state.demo_inventory()
+    device = state.inventory["devices"][0]
+    state.inventory["devices"] = [device]
+    key = app.did(device)
+    now = datetime.now(app.KST)
+    earlier = now - timedelta(hours=1)
+    good = {"deviceId": key, "time": earlier.isoformat(), "value": "present"}
+    bad = {"deviceId": key, "time": "invalid"}
+    pages = [{key: [bad, good]}, {key: []}]
+    with patch.object(app, "MAX_DEVICE_HISTORY", 2), patch.object(
+            state, "fetch_device_histories", side_effect=pages) as fetch:
+        state._capture_raw_history(now)
+        assert fetch.call_args.args[2] == earlier
+        assert state.archive_cursors[key] == now
+    with patch.object(app, "MAX_DEVICE_HISTORY", 2), patch.object(
+            state, "fetch_device_histories", return_value={key: [bad, bad]}):
+        state._capture_raw_history(now + timedelta(minutes=5))
+        assert state.archive_cursors[key] == now
+    session = app.ReportSession()
+    state.lan_views["demo"] = (0, session)
+    for view in (state.local_session, session):
+        view.jobs["active"] = {"status": "running"}
+        def finish(delay):
+            assert not state.api_lock.locked()
+            view.jobs["active"]["status"] = "done"
+        with patch.object(state.raw_archive_scheduler_stop, "wait", side_effect=finish) as wait, \
+                patch.object(app, "run_json", return_value=[]):
+            state._device_history_page(device, now, 100, background=True, check_connection=lambda: None)
+            wait.assert_called_once()
+    state.interactive_requests = 1
+    with patch.object(app.time, "monotonic", side_effect=[0, 31]):
+        state._yield_to_reports(lambda: None)
 
 
 def check_long_ranges():
@@ -122,7 +161,16 @@ def check_partial_coverage():
     assert not any(row["missing"] for row in report["daily"][5:])
     state._put_room_report_cache(*args, snapshot)
     assert state._get_room_report_cache(*args[:2], report["startDate"], *args[3:]) is snapshot
-    state.active_report = snapshot
+    state.local_session.active_report = snapshot
+    late = dict(rows[0], time="2026-12-02T12:00:00+09:00")
+    start = end - timedelta(days=15)
+    state._save_raw_history({key: [late]}, start, end)
+    assert state.archive_revision > snapshot.archive_revision
+    latest = state._analysis_history(*args[:2], [device], report["startDate"], args[3],
+                                     start, end, args[4])
+    assert len(latest[key]) == 16 and len(snapshot.history[key]) == 15
+    assert state._get_room_report_cache(*args[:2], report["startDate"], *args[3:]) is None
+    assert state._get_room_report_cache(*args) is None
     csv = state.export_csv().decode("utf-8-sig")
     assert "2026-12-01" in csv
     assert all(line.endswith(",0,탐지기록 없음") for line in csv.splitlines()
@@ -141,6 +189,7 @@ if __name__ == "__main__":
     with TemporaryDirectory() as folder, patch.object(app, "RAW_CSV_DIR", None), \
             patch.object(app, "RAW_CSV_FALLBACK_DIR", Path(folder)), patch.object(app, "log_error"):
         check_archive()
+        check_paging_and_priority()
     with TemporaryDirectory() as folder, patch.object(app, "RAW_CSV_DIR", None), \
             patch.object(app, "RAW_CSV_FALLBACK_DIR", Path(folder)):
         check_long_ranges()

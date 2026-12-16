@@ -1,23 +1,26 @@
 # SmartThings 재실 센서 모니터
 
-## 사내망 접속 (V0.1.38)
+## 사내망 접속 (V0.1.41)
 
 서버 PC에서 `run_dashboard.bat`을 실행하고 [로컬 화면](http://127.0.0.1:8765/)에서 SmartThings에 연결합니다.
-같은 192.168.2.0/24 대역의 PC와 모바일은 [사내망 화면](http://192.168.2.164:28474/)을 엽니다.
+허용한 사내망의 PC와 모바일에서 `http://서버IP:포트/`를 엽니다. 실제 주소는 실행기가 표시하며 `.lan/config.json`의 serverIp와 webPort로 정합니다.
 목록이 비어 있으면 서버에서 연결을 마친 뒤 **서버 목록 새로고침**을 누릅니다.
 서버가 실행 중이어야 합니다. 게스트 Wi-Fi, 다른 VLAN, 무선 단말 격리 환경에서는 접속이 제한됩니다.
 
 별도 인증과 TLS 없이 허용 대역 전체에서 센서 이력, 카메라 이벤트, 보고서와 첨부 내용을 열람하고 내려받을 수 있습니다.
 신뢰하는 사내망에서만 사용합니다. 브라우저 세션 쿠키는 조회 작업 분리용이며 마지막 사용 후 30분 동안 유지됩니다.
-최대 32개 세션을 지원합니다. 저장 및 계정 관리는 로컬에서 수행합니다. SQLite와 CSV는 서버 PC에서 관리합니다.
+리포트 조회 시작 시 세션을 만들며 최대 32개를 지원합니다. 한 세션에서 완료한 최근 10개 작업의 결과를 보관합니다. 새 조회와 분석은 최신 CSV를 사용하고 작업별 CSV 다운로드는 조회 시점 결과를 유지합니다. LAN의 HTML 보고서는 서버에 파일로 남기지 않습니다. 저장 및 계정 관리는 로컬에서 수행합니다.
 
-이 PC에서는 JMS의 nginx.exe를 별도 프로세스로 실행합니다. JMS 설정 및 포트는 변경하지 않습니다.
-주소를 고정하거나 DHCP 예약을 권장합니다. 재설치 시 아래 절차는 서버 PC에만 적용합니다.
+설치본은 전용 `nginx/nginx.exe`와 라이선스를 포함합니다. 설치 업데이트 시 기존 `.lan/config.json`은 유지됩니다.
+서버 주소는 고정하거나 DHCP 예약을 권장합니다. 다음은 서버 PC에서 처음 공유할 때의 절차입니다.
 
-1. `presence-lan.ps1`의 Nginx 경로, 이더넷 이름, IP와 허용 대역을 확인하고 `presence-nginx.conf`의 주소 및 대역과 맞춥니다.
+1. 설치 폴더에 `.lan` 폴더를 만들고 `lan-config.example.json`을 `.lan/config.json`으로 복사합니다. serverIp, webPort, allowedNetwork(사설 IPv4 CIDR), interfaceAlias(Windows 어댑터 이름)를 설정합니다. nginxPath는 설치 폴더 기준 상대 경로입니다. `powershell.exe -ExecutionPolicy Bypass -File .\presence-lan.ps1 -Action Test`로 설정을 검사합니다.
 2. 설치 폴더의 관리자 PowerShell에서 `powershell.exe -ExecutionPolicy Bypass -File .\presence-lan.ps1 -Action Firewall`을 실행합니다.
 3. 일반 PowerShell에서 `New-Item -ItemType File -Force .lan\enabled`를 실행하고 `run_dashboard.bat`을 시작합니다. 로컬 실행기에서 프록시를 함께 시작합니다.
 4. 공유를 중단하려면 `.lan\enabled`를 지우고 `powershell.exe -ExecutionPolicy Bypass -File .\presence-lan.ps1 -Action Stop`을 실행합니다. 관리자 PowerShell에서 같은 명령의 동작을 `RemoveFirewall`로 바꿔 규칙을 제거합니다.
+
+주소나 프로그램 경로를 바꿀 때는 기존 설정으로 Stop을 실행한 후 설정을 바꾸고 Test, Firewall, Start 순서로 적용합니다.
+LAN에서는 IP별로 보고서 생성과 HTML 합계 초당 1회, 오탐 분석과 카메라 이벤트 합계 초당 5회를 기준으로 짧은 연속 요청을 허용합니다. 초과하면 HTTP 429를 반환합니다.
 
 SmartThings의 조도, 온도, 습도, 재실 이벤트를 조회하는 Windows용 대시보드입니다. 센서별 이력 비교, 시간축 확대, 카메라 기록과 주말·공휴일 24시간 옵션을 이용한 무인시간 오탐 분석, 시간대별 오탐 추이와 발생 사례 확인, HTML·CSV 내보내기를 지원합니다.
 
