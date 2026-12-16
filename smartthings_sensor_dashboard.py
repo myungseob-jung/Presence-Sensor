@@ -38,7 +38,7 @@ from zoneinfo import ZoneInfo
 import holidays
 
 APP_TITLE = "SmartThings 재실 센서 모니터"
-APP_VERSION = "0.1.41"
+APP_VERSION = "0.1.44"
 DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
 LIVE_HISTORY_RETENTION = timedelta(days=7)
@@ -128,6 +128,10 @@ ROOM_REPORT_CACHE_SIZE = 16
 
 class DashboardError(RuntimeError):
     pass
+
+
+class HistoryRateLimited(DashboardError):
+    """A history request cannot run yet. Reports can use the CSV archive."""
 
 
 class ArchiveCaptureDeferred(Exception):
@@ -251,10 +255,26 @@ def find_cli() -> str | None:
     return None
 
 
-def run_cli(cli: str, args: list[str], timeout: int = 600) -> str:
+def cli_environment(account: int):
+    if account == 1:
+        return None
+    # Keep OAuth caches out of the project, including when it lives on a share.
+    root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local") / "PresenceSensor"
+    install = hashlib.sha256(str(BASE_DIR).casefold().encode()).hexdigest()[:16]
+    home = root / install / f"account-{account}"
+    home.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("SMARTTHINGS_", "ST_TOKEN"))}
+    env.update(USERPROFILE=str(home), HOME=str(home), APPDATA=str(home / "Roaming"),
+               LOCALAPPDATA=str(home / "Local"), XDG_CONFIG_HOME=str(home / "config"),
+               XDG_DATA_HOME=str(home / "data"), XDG_CACHE_HOME=str(home / "cache"))
+    return env
+
+
+def run_cli(cli: str, args: list[str], timeout: int = 600, *, account: int = 1) -> str:
     try:
         p = subprocess.run(
-            [cli] + args,
+            [cli] + args + (["--profile", f"presence{account}"] if account != 1 and args != ["--version"] else []),
+            env=cli_environment(account),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -277,8 +297,8 @@ def run_cli(cli: str, args: list[str], timeout: int = 600) -> str:
     return p.stdout
 
 
-def run_json(cli: str, args: list[str], timeout: int = 600) -> Any:
-    return parse_json_loose(run_cli(cli, args, timeout))
+def run_json(cli: str, args: list[str], timeout: int = 600, *, account: int = 1) -> Any:
+    return parse_json_loose(run_cli(cli, args, timeout, account=account))
 
 
 def did(d: dict[str, Any]) -> str:
@@ -449,7 +469,32 @@ class ReportSession:
 
 
 class State:
-    def __init__(self, demo: bool = False):
+    def _run_cli(self, args: list[str], timeout: int) -> str:
+        return run_cli(self.cli, args, timeout, account=self.account)
+
+    def _run_json(self, args: list[str], timeout: int) -> Any:
+        return run_json(self.cli, args, timeout, account=self.account)
+
+    def __init__(self, demo: bool = False, account: int = 1):
+        if account not in (1, 2, 3):
+            raise ValueError("Invalid account slot")
+        self.account = account
+        folder = Path("accounts") / str(account)
+
+        def local(path: Path) -> Path:
+            return path if account == 1 else BASE_DIR / folder / path.name
+
+        self.raw_csv_root = RAW_CSV_DIR
+        self.raw_csv_dir = RAW_CSV_DIR
+        if account != 1 and RAW_CSV_DIR:
+            self.raw_csv_dir = RAW_CSV_DIR / folder
+        self.raw_csv_fallback_dir = local(RAW_CSV_FALLBACK_DIR)
+        self.resume_cli = local(RESUME_CLI)
+        self.history_refresh_db = local(HISTORY_REFRESH_DB)
+        self.idle_review_db = local(IDLE_REVIEW_DB)
+        self.report_dir = local(REPORT_DIR)
+        self.report_extra_file = local(REPORT_EXTRA_FILE)
+        self.camera_map_file = local(CAMERA_MAP_FILE)
         self.demo = demo
         self.cli = None if demo else find_cli()
         self.version = "DEMO" if demo else ""
@@ -470,6 +515,7 @@ class State:
         self.device_health_cache: dict[str, dict[str, Any]] = {}
         self.api_lock = threading.Lock()
         self.last_api_call_at = 0.0
+        self.history_retry_at = 0.0
         self.raw_archive_lock = threading.RLock()
         self.raw_archive_day_cache: dict[Path, RawArchiveDay] = {}
         self.raw_archive_scheduler_stop = threading.Event()
@@ -500,7 +546,7 @@ class State:
 
         if self.cli and not self.version:
             try:
-                self.version = run_cli(self.cli, ["--version"], 30).strip()
+                self.version = self._run_cli(["--version"], 30).strip()
             except Exception:
                 self.version = "확인 실패"
 
@@ -526,10 +572,10 @@ class State:
             "cliVersion": self.version,
             "cliSize": size,
             "inventoryLoaded": self.inventory is not None,
-            "rawCsvNetworkConfigured": RAW_CSV_DIR is not None,
-            "rawCsvPath": str(RAW_CSV_DIR or RAW_CSV_FALLBACK_DIR),
+            "rawCsvNetworkConfigured": self.raw_csv_dir is not None,
+            "rawCsvPath": str(self.raw_csv_dir or self.raw_csv_fallback_dir),
             "rawCsvConfigPath": str(RAW_ARCHIVE_CONFIG_FILE),
-            "rawCsvFallbackPath": str(RAW_CSV_FALLBACK_DIR),
+            "rawCsvFallbackPath": str(self.raw_csv_fallback_dir),
             "rawCsvLastStorage": last_storage,
             "archiveStatus": self.archive_status,
             "rawCsvPendingSyncDates": pending_sync_dates,
@@ -603,21 +649,23 @@ class State:
 
     def _logout(self) -> dict[str, Any]:
         cli_message = "로그아웃 완료"
+        cli_ok = True
 
         if not self.demo and self.cli:
             try:
-                out = run_cli(self.cli, ["logout"], 60).strip()
+                out = self._run_cli(["logout"], 60).strip()
                 if out:
                     cli_message = out
             except Exception as e:
                 # CLI가 이미 로그아웃 상태여도 Dashboard local state는 반드시 초기화한다.
                 log_error("explicit logout", e)
+                cli_ok = False
                 cli_message = f"CLI 로그아웃 응답: {e}"
 
         self._clear_session(clear_saved_history=True)
 
         return {
-            "ok": True,
+            "ok": cli_ok,
             "message": cli_message,
             "appVersion": APP_VERSION,
         }
@@ -626,7 +674,7 @@ class State:
         with self.lock:
             if clear_saved_history and not self.demo:
                 try:
-                    RESUME_CLI.unlink(missing_ok=True)
+                    self.resume_cli.unlink(missing_ok=True)
                 except OSError as exc:
                     log_error("remove CLI resume flag", exc)
             self.inventory = None
@@ -646,9 +694,9 @@ class State:
             self.room_report_cache.clear()
             self.device_caps_cache.clear()
             self.device_health_cache.clear()
-            if clear_saved_history and not self.demo and HISTORY_REFRESH_DB.exists():
+            if clear_saved_history and not self.demo and self.history_refresh_db.exists():
                 try:
-                    with closing(sqlite3.connect(HISTORY_REFRESH_DB, timeout=0.25)) as db, db:
+                    with closing(sqlite3.connect(self.history_refresh_db, timeout=0.25)) as db, db:
                         db.execute("DELETE FROM history_cache")
                 except (OSError, sqlite3.Error) as e:
                     log_error("clear saved SmartThings history cache", e)
@@ -673,15 +721,16 @@ class State:
                 "SmartThings CLI를 찾지 못했습니다. smartthings.exe를 대시보드 폴더에 두거나 PATH에 추가하세요."
             )
 
+        self.resume_cli.parent.mkdir(parents=True, exist_ok=True)
         if force_login:
             try:
-                run_cli(self.cli, ["logout"], 60)
+                self._run_cli(["logout"], 60)
             except Exception as e:
-                log_error("logout before fresh login", e)
+                raise DashboardError("이전 CLI 세션을 종료하지 못했습니다. 연결을 다시 시도하세요.") from e
             self._clear_session(clear_saved_history=True)
 
-        locations_raw = items(run_json(self.cli, ["locations", "-j"], 300))
-        devices_raw = items(run_json(self.cli, ["devices", "-j"], 300))
+        locations_raw = items(self._run_json(["locations", "-j"], 300))
+        devices_raw = items(self._run_json(["devices", "-j"], 300))
 
         location_name = {lid(x): str(x.get("name") or "(이름 없는 장소)") for x in locations_raw}
 
@@ -691,7 +740,7 @@ class State:
             if not locid:
                 continue
             room_items = items(
-                run_json(self.cli, ["locations:rooms", "-l", locid, "-j"], 180)
+                self._run_json(["locations:rooms", "-l", locid, "-j"], 180)
             )
             for room in room_items:
                 rr = dict(room)
@@ -755,7 +804,7 @@ class State:
             self.inventory = inv
             self.archive_status = "자동 수집 준비"
             try:
-                RESUME_CLI.touch()
+                self.resume_cli.touch()
             except OSError as exc:
                 log_error("save CLI resume flag", exc)
             self.archive_wake.set()
@@ -795,7 +844,7 @@ class State:
             return result
 
         try:
-            detail_obj = run_json(self.cli, ["devices", device_id, "-j"], 120)
+            detail_obj = self._run_json(["devices", device_id, "-j"], 120)
             detail_list = items(detail_obj)
             detail = detail_list[0] if detail_list else (detail_obj if isinstance(detail_obj, dict) else {})
             caps = self._extract_capabilities(detail)
@@ -899,7 +948,6 @@ class State:
         timeout: int = 240,
         background: bool = False,
         check_connection=None,
-        retry_progress=None,
     ) -> list[dict[str, Any]]:
         """
         Fast history page.
@@ -917,10 +965,21 @@ class State:
         device_id = did(device)
         limit = max(1, min(int(limit), 1500))
 
-        for attempt in range(max_retries):
+        attempt = 0
+        while attempt < max_retries:
+            # Background retries must never own api_lock while waiting. Interactive
+            # reports use the archive immediately instead of joining the retry queue.
             if background:
+                while (remaining := self.history_retry_at - time.monotonic()) > 0:
+                    check_connection()
+                    time.sleep(min(1.0, remaining))
                 self._yield_to_reports(check_connection)
             with self.api_lock:
+                if self.history_retry_at > time.monotonic():
+                    if background:
+                        continue
+                    raise HistoryRateLimited("SmartThings 이력 요청 제한(429)")
+                attempt += 1
                 if check_connection:
                     check_connection()
                 # Only pace CLI invocations lightly. Each CLI call already performs
@@ -931,8 +990,7 @@ class State:
                     time.sleep(min_interval - elapsed)
 
                 try:
-                    obj = run_json(
-                        self.cli,
+                    obj = self._run_json(
                         [
                             "devices:history",
                             device_id,
@@ -957,7 +1015,7 @@ class State:
                     is_429 = (
                         "TooManyRequest" in text
                         or "Too Many Requests" in text
-                        or "status 429" in text
+                        or re.search(r"\b429\b", text)
                     )
                     epoch_bug = (
                         "Cannot read properties of undefined" in text
@@ -975,27 +1033,12 @@ class State:
                     if not is_429:
                         raise
 
-                    m = re.search(r"retry in\s+(\d+)\s+millis", text, re.I)
-                    if m:
-                        wait_s = max(1.0, int(m.group(1)) / 1000.0 + 0.8)
-                    else:
-                        wait_s = min(60.0, 5.0 * (attempt + 1))
-
-                    if attempt >= max_retries - 1:
-                        raise DashboardError(
-                            f"{label(device)}: SmartThings API 429가 반복되어 조회를 중단했습니다."
-                        ) from e
-
-                    if check_connection or retry_progress:
-                        retry_at = time.monotonic() + wait_s
-                        while (remaining := retry_at - time.monotonic()) > 0:
-                            if check_connection:
-                                check_connection()
-                            if retry_progress:
-                                retry_progress(remaining)
-                            time.sleep(min(1.0, remaining))
-                    else:
-                        time.sleep(wait_s)
+                    m = re.search(r"retry in\s+(\d+)\s*(?:millis|ms)", text, re.I)
+                    wait_s = (max(1.0, int(m.group(1)) / 1000.0 + 0.8)
+                              if m else min(60.0, 5.0 * attempt))
+                    self.history_retry_at = time.monotonic() + wait_s
+                    if not background or attempt >= max_retries:
+                        raise HistoryRateLimited("SmartThings 이력 요청 제한(429)") from e
 
         return []
 
@@ -1093,10 +1136,6 @@ class State:
             cursor = end
             page_no = 0
 
-            def report_retry(seconds: float) -> None:
-                progress_cb(index - 1, total_devices,
-                            f"{label(d)} · SmartThings 요청 제한(429) · {int(seconds + .99)}초 후 재시도")
-
             while len(collected) < per_device_limit:
                 page_no += 1
                 remaining = per_device_limit - len(collected)
@@ -1116,7 +1155,6 @@ class State:
                     d,
                     cursor,
                     request_limit,
-                    retry_progress=report_retry if progress_cb else None,
                     **(page_options or {}),
                 )
 
@@ -1313,7 +1351,7 @@ class State:
 
     def _raw_archive_directories(self) -> list[Path]:
         directories = []
-        for directory in (RAW_CSV_DIR, RAW_CSV_FALLBACK_DIR):
+        for directory in (self.raw_csv_dir, self.raw_csv_fallback_dir):
             if directory is not None and directory not in directories:
                 directories.append(directory)
         return directories
@@ -1362,9 +1400,9 @@ class State:
                     with self.lock:
                         self.archive_revision += 1
                 with self.lock:
-                    if RAW_CSV_DIR is None:
+                    if self.raw_csv_dir is None:
                         self.raw_archive_last_storage = "local"
-                    elif directory == RAW_CSV_DIR:
+                    elif directory == self.raw_csv_dir:
                         self.raw_archive_pending_sync_dates.discard(event_date)
                         self.raw_archive_last_storage = (
                             "fallback"
@@ -1646,7 +1684,7 @@ class State:
                 + (f" · {failures}대 재시도 예정" if failures else "")
             )
 
-    def start_raw_archive_scheduler(self) -> None:
+    def start_raw_archive_scheduler(self, delay: float = 0) -> None:
         if self.demo:
             return
         with self.lock:
@@ -1655,7 +1693,9 @@ class State:
             self.raw_archive_scheduler_started = True
 
         def run() -> None:
-            if self.cli and RESUME_CLI.is_file() and self.inventory is None:
+            if delay and self.raw_archive_scheduler_stop.wait(delay):
+                return
+            if self.cli and self.resume_cli.is_file() and self.inventory is None and not self.login_lock.locked():
                 try:
                     self.load_inventory()
                 except Exception as exc:
@@ -1665,6 +1705,8 @@ class State:
             while not self.raw_archive_scheduler_stop.is_set():
                 self.archive_wake.wait(300)
                 self.archive_wake.clear()
+                if self.raw_archive_scheduler_stop.is_set():
+                    break
                 try:
                     self._capture_raw_history()
                 except ArchiveCaptureDeferred:
@@ -1673,7 +1715,7 @@ class State:
                     log_error("automatic raw history", exc)
                     self.archive_status = "자동 수집 실패 · 5분 후 재시도"
 
-        threading.Thread(target=run, name="raw-history-archive", daemon=True).start()
+        threading.Thread(target=run, name=f"raw-history-archive-{self.account}", daemon=True).start()
 
     def _filter_history_to_range(
         self,
@@ -1696,10 +1738,10 @@ class State:
         return datetime.now(KST).replace(second=0, microsecond=0) - LIVE_HISTORY_RETENTION
 
     def _load_saved_history_cache(self, key: tuple) -> dict[str, Any] | None:
-        if not HISTORY_REFRESH_DB.is_file():
+        if not self.history_refresh_db.is_file():
             return None
         try:
-            with closing(sqlite3.connect(HISTORY_REFRESH_DB, timeout=0.25)) as db:
+            with closing(sqlite3.connect(self.history_refresh_db, timeout=0.25)) as db:
                 row = db.execute(
                     "SELECT start_time, end_time, events, saved_at FROM history_cache WHERE scope = ?",
                     (json.dumps(key, separators=(",", ":")),),
@@ -1721,7 +1763,8 @@ class State:
                 return
             rows = self._history_range_view(data, start, end, key[-1])
             try:
-                with closing(sqlite3.connect(HISTORY_REFRESH_DB, timeout=0.25)) as db, db:
+                self.history_refresh_db.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(self.history_refresh_db, timeout=0.25)) as db, db:
                     db.execute(
                         "CREATE TABLE IF NOT EXISTS history_cache ("
                         "scope TEXT PRIMARY KEY, start_time TEXT, end_time TEXT, events TEXT, saved_at REAL)"
@@ -1978,11 +2021,7 @@ class State:
                 device_id = did(d)
                 checked_at = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
                 try:
-                    obj = run_json(
-                        self.cli,
-                        ["devices:health", device_id, "-j"],
-                        60,
-                    )
+                    obj = self._run_json(["devices:health", device_id, "-j"], 60)
                     if isinstance(obj, list):
                         obj = obj[0] if obj and isinstance(obj[0], dict) else {}
                     if not isinstance(obj, dict):
@@ -2217,15 +2256,21 @@ class State:
             except Exception as e:
                 if isinstance(e, DashboardError) and str(e) == "SUPERSEDED":
                     raise
-                log_error("get_history_with_incremental_cache", e)
+                limited = isinstance(e, HistoryRateLimited)
+                if not limited:
+                    log_error("get_history_with_incremental_cache", e)
                 if self.demo:
                     raise
                 with self.raw_archive_lock:
                     data = self._load_raw_history({did(d) for d in devices}, start, end,
                                                   missing_days=missing_days)
                 query_mode = "archive"
-                query_detail = "CLI 조회 실패 · 보관 Raw CSV 조회"
-                warning = "CLI 조회 실패로 Raw CSV만 표시합니다. 일부 기록이 누락될 수 있습니다."
+                if limited:
+                    query_detail = "SmartThings 요청 제한(429) · 보관 Raw CSV 조회"
+                    warning = "저장된 이력만 표시합니다. 최신 기록이 누락될 수 있으니 잠시 후 다시 조회하세요."
+                else:
+                    query_detail = "CLI 조회 실패 · 보관 Raw CSV 조회"
+                    warning = "CLI 조회 실패로 Raw CSV만 표시합니다. 일부 기록이 누락될 수 있습니다."
             if live_start > start:
                 query_detail += " · 최근 7일 이전은 Raw CSV 조회"
 
@@ -2723,12 +2768,11 @@ class State:
         except ValueError as e:
             raise DashboardError("무인시간 날짜/시간 형식을 확인하세요.") from e
 
-    @staticmethod
-    def _load_idle_event_reviews() -> dict[str, IdleEventReview]:
-        if not IDLE_REVIEW_DB.exists():
+    def _load_idle_event_reviews(self) -> dict[str, IdleEventReview]:
+        if not self.idle_review_db.exists():
             return {}
         try:
-            with closing(sqlite3.connect(IDLE_REVIEW_DB)) as db:
+            with closing(sqlite3.connect(self.idle_review_db)) as db:
                 db.execute(IDLE_REVIEW_SCHEMA)
                 db.execute(IDLE_REVIEW_NOTES_SCHEMA)
                 rows = db.execute("""
@@ -2750,8 +2794,7 @@ class State:
         except sqlite3.Error as e:
             raise DashboardError("저장된 오탐 판정을 읽을 수 없습니다.") from e
 
-    @staticmethod
-    def save_idle_event_review(data: dict[str, Any]) -> dict[str, str]:
+    def save_idle_event_review(self, data: dict[str, Any]) -> dict[str, str]:
         if not isinstance(data, dict):
             raise DashboardError("오탐 판정의 저장 형식이 올바르지 않습니다.")
         event_id = data.get("eventId")
@@ -2770,7 +2813,8 @@ class State:
                 raise DashboardError(f"{label}은 최대 {limit}자까지 입력할 수 있습니다.")
             notes[field] = value.strip()
         try:
-            with closing(sqlite3.connect(IDLE_REVIEW_DB)) as db, db:
+            self.idle_review_db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(self.idle_review_db)) as db, db:
                 db.execute(IDLE_REVIEW_SCHEMA)
                 db.execute(IDLE_REVIEW_NOTES_SCHEMA)
                 if decision == "auto":
@@ -2797,7 +2841,7 @@ class State:
                         )
                     else:
                         db.execute("DELETE FROM idle_event_review_notes WHERE event_id = ?", (event_id,))
-        except sqlite3.Error as e:
+        except (OSError, sqlite3.Error) as e:
             raise DashboardError("오탐 판정을 PC에 저장할 수 없습니다.") from e
         return {"eventId": event_id, "decision": decision}
 
@@ -4131,16 +4175,21 @@ class State:
         lanes, _ = self._presence_timeline_lanes(snapshot)
         selected = self._select_live_timeline_lanes(lanes, device_id, device_ids)
         scope = tuple(sorted(lane["deviceId"] for lane in selected))
-        if RAW_CSV_DIR is None:
+        if self.raw_csv_dir is None:
             raise DashboardError("Raw CSV 네트워크 경로를 설정한 뒤 측정을 시작하세요.")
 
         recording_id = uuid.uuid4().hex
         started_at = datetime.now(KST)
-        directory = RAW_CSV_DIR / TIMELINE_CSV_FOLDER
+        directory = self.raw_csv_dir / TIMELINE_CSV_FOLDER
         path = directory / f"{started_at:%Y-%m-%d_%H%M%S}_{recording_id[:12]}.csv"
         try:
-            # The configured archive is the parent. Only create the dedicated child.
-            directory.mkdir(exist_ok=True)
+            if not self.raw_csv_root or not self.raw_csv_root.is_dir():
+                raise DashboardError("Raw CSV 네트워크 기본 폴더에 연결할 수 없습니다.")
+            # Create only descendants, even if the share disappears after is_dir().
+            parent = self.raw_csv_root
+            for part in directory.relative_to(parent).parts:
+                parent = parent / part
+                parent.mkdir(exist_ok=True)
             with path.open("x", encoding="utf-8-sig", newline="") as output:
                 csv.writer(output).writerow(TIMELINE_CSV_FIELDS)
         except OSError as e:
@@ -4354,7 +4403,7 @@ class State:
                 args = ["devices", "-s", "-H", "-j"]
                 for device_id in key:
                     args.extend(["-d", device_id])
-                devices = items(run_json(self.cli, args, 20))
+                devices = items(self._run_json(args, 20))
                 sampled_at = int(datetime.now(KST).timestamp() * 1000)
                 cache.pop(key, None)
                 cache[key] = (time.monotonic(), sampled_at, devices)
@@ -4770,9 +4819,9 @@ class State:
             "updatedAt": "",
         }
         try:
-            if not REPORT_EXTRA_FILE.exists():
+            if not self.report_extra_file.exists():
                 return default
-            obj = json.loads(REPORT_EXTRA_FILE.read_text(encoding="utf-8"))
+            obj = json.loads(self.report_extra_file.read_text(encoding="utf-8"))
             if not isinstance(obj, dict):
                 return default
         except Exception:
@@ -4847,7 +4896,8 @@ class State:
                 "dataUrl": data_url,
             })
 
-        REPORT_EXTRA_FILE.write_text(
+        self.report_extra_file.parent.mkdir(parents=True, exist_ok=True)
+        self.report_extra_file.write_text(
             json.dumps(clean, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -4860,9 +4910,9 @@ class State:
     def load_camera_map(self) -> dict[str, Any]:
         default = {"version": 1, "rooms": {}}
         try:
-            if not CAMERA_MAP_FILE.exists():
+            if not self.camera_map_file.exists():
                 return default
-            obj = json.loads(CAMERA_MAP_FILE.read_text(encoding="utf-8"))
+            obj = json.loads(self.camera_map_file.read_text(encoding="utf-8"))
             if not isinstance(obj, dict):
                 return default
             rooms = obj.get("rooms")
@@ -4993,7 +5043,8 @@ class State:
             else:
                 rooms.pop(key, None)
 
-            CAMERA_MAP_FILE.write_text(
+            self.camera_map_file.parent.mkdir(parents=True, exist_ok=True)
+            self.camera_map_file.write_text(
                 json.dumps(cfg_all, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
@@ -5885,11 +5936,11 @@ class State:
         report_bytes = report_html.encode("utf-8")
         if not save_local:
             return report_bytes, f"SmartThings_Report_{safe_room}_{date_stamp}.html"
-        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        self.report_dir.mkdir(parents=True, exist_ok=True)
         seq = 1
         while True:
             filename = f"SmartThings_Report_{safe_room}_{date_stamp}_{seq:02d}.html"
-            saved_path = REPORT_DIR / filename
+            saved_path = self.report_dir / filename
             try:
                 with saved_path.open("xb") as output:
                     output.write(report_bytes)
@@ -6253,7 +6304,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
   <div class="field" style="min-width:120px"><label for="limit">CLI 장치별 상한 <span id="limitUsage" class="limit-usage" aria-live="polite">사용량 -</span></label><input id="limit" type="number" min="100" max="5000" step="100" value="2000"></div>
   <button id="connect" class="ghost" onclick="connect()">연결 / 로그인</button>
   <button id="autoLogin" class="ghost" onclick="autoLoginConnect()">자동로그인</button>
-  <button id="logoutBtn" class="ghost" onclick="logoutSmartThings()">로그아웃 / 계정전환</button>
+  <button id="logoutBtn" class="ghost" onclick="logoutSmartThings()">로그아웃</button>
   <button id="run" class="primary" onclick="startReport()">리포트 조회</button>
   <button class="ghost" onclick="setRange(0)">오늘</button>
   <button class="ghost" onclick="setRange(7)">7일</button>
@@ -6855,6 +6906,10 @@ async function status(){
       $("status").textContent="사내망 조회 전용 · V"+s.appVersion+" · "+s.archiveStatus;
       return;
     }
+    for(const slot of [s,...(s.additionalAccounts||[])]){
+      const badge=$("accountStatus"+slot.account);
+      if(badge)badge.textContent=slot.archiveStatus;
+    }
     const pendingDates=Array.isArray(s.rawCsvPendingSyncDates)?s.rawCsvPendingSyncDates:[];
     const rawCsvLabel=s.rawCsvLastStorage==="fallback"
       ? `Raw CSV 로컬 임시 저장 · NAS 동기화 대기 ${pendingDates.length}일`
@@ -7002,68 +7057,14 @@ async function autoLoginConnect(){
 }
 
 async function logoutSmartThings(){
+  if(!confirm("현재 계정의 자동 수집을 중지하고 로그아웃할까요? 저장한 CSV는 유지됩니다."))return;
   busy(true);
-  msg("로그아웃 중입니다. CLI 세션과 Dashboard 캐시를 초기화합니다.","info");
-
-  let versionPill="";
   try{
-    // 1) SmartThings CLI session + dashboard cache clear
     const result=await getJSON("/api/logout");
-    versionPill=`<span class="pill">앱 V${esc(result.appVersion)}</span>`;
-
-    // 2) Reset browser dashboard state
-    inventory=null;
-    selectedRoomId="";
-    rawData=[];
-    lastReportResult=null;
-    fluctuationData=null;
-    updateChartZoomControls(null);
-    ++chartRequestSeq;
-    resetIdleAnalysisForReport(null);
-    void loadPresenceTimeline(null);
-
-    const loc=$("location");
-    loc.innerHTML='<option value="">Samsung Account 로그인 중...</option>';
-    loc.disabled=true;
-
-    $("roomList").innerHTML="";
-    $("pageTitle").textContent="계정 전환";
-    $("pageSub").textContent="Samsung Account 로그인 창에서 사용할 계정으로 로그인하세요.";
-
-    $("summary").style.display="none";
-    $("dailyCoverage").hidden=true;
-    $("deviceGrid").innerHTML='<div class="empty">Samsung Account 로그인 완료 후 장소/Room을 자동으로 다시 불러옵니다.</div>';
-    $("dailyRows").innerHTML='<tr><td colspan="9" style="text-align:center">데이터 없음</td></tr>';
-
-    if($("rawRows")){
-      $("rawRows").innerHTML='<tr><td colspan="6" style="text-align:center;color:#aaa">새 계정 로그인 후 Raw Data가 표시됩니다.</td></tr>';
-    }
-    if($("rawCount")) $("rawCount").textContent="";
-    if($("rawConsoleTitle")) $("rawConsoleTitle").textContent="Raw History";
-    if($("rawConsoleMeta")) $("rawConsoleMeta").textContent="계정 전환 중";
-
-    if($("chartSingle")) $("chartSingle").innerHTML='<div class="fluct-empty">새 계정 로그인 후 표시됩니다.</div>';
-    if($("chartAll")) $("chartAll").innerHTML='<div class="fluct-empty">새 계정 로그인 후 표시됩니다.</div>';
-    if($("chartSingleLegend")) $("chartSingleLegend").innerHTML="";
-    if($("chartAllLegend")) $("chartAllLegend").innerHTML="";
-
-    $("status").innerHTML=`<span class="pill">CLI 로그아웃 완료</span><span class="pill">Samsung Account 로그인 대기</span>${versionPill}`;
-
-    // 3) Immediately start a fresh SmartThings/Samsung Account authorization flow.
-    // load_inventory(force_login=True) performs CLI logout once more safely,
-    // then the first API command causes SmartThings CLI to open Samsung Account OAuth.
-    msg("CLI 로그아웃 완료 · Samsung Account 로그인을 시작합니다. 브라우저 인증을 완료하세요.","info");
-
-    const newInventory=await getJSON("/api/connect?auth=fresh");
-    await applyInventory(newInventory,"새 Samsung Account 로그인");
-
+    if(!result.ok)alert("자동 수집은 중지했지만 CLI 로그아웃을 확인하지 못했습니다. 다시 로그아웃하세요.");
+    location.reload();
   }catch(e){
-    // Logout itself may have succeeded even if the user cancels the new login.
-    msg("CLI/Dashboard 로그아웃은 완료되었습니다. Samsung Account 로그인은 완료되지 않았습니다: "+e.message,"warn");
-    $("status").innerHTML=`<span class="pill">로그아웃됨</span><span class="pill">로그인 필요</span>${versionPill}`;
-    $("pageTitle").textContent="로그인 필요";
-    $("pageSub").textContent="상단의 [연결 / 로그인]을 눌러 Samsung Account 로그인을 다시 시작하세요.";
-  }finally{
+    msg("로그아웃 실패: "+e.message,"err");
     busy(false);
   }
 }
@@ -9857,11 +9858,31 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", f"ps_view={self.new_view}; Path=/; HttpOnly; SameSite=Strict")
         super().end_headers()
 
+    def account_route(self, parsed):
+        if not parsed.path.startswith("/accounts/"):
+            return STATE, parsed
+        match = re.fullmatch(r"/accounts/([23])(/.*)", parsed.path)
+        if not match or self.headers.get("X-Presence-LAN") == "1" or self.client_address[0] != "127.0.0.1":
+            return None, parsed
+        return EXTRA_ACCOUNTS.get(int(match[1])), parsed._replace(path=match[2])
+
     def do_GET(self):
         p = urlparse(self.path)
         q = parse_qs(p.query)
         lan = self.headers.get("X-Presence-LAN") == "1"
-        state = STATE
+        redirect = bool(re.fullmatch(r"/accounts/[23]", p.path))
+        if redirect:
+            p = p._replace(path=p.path + "/")
+            target = p.path + ("?" + p.query if p.query else "")
+        state, p = self.account_route(p)
+        if state is None:
+            return self.send_json({"error": "Not Found"}, 404)
+        if redirect:
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         session = None
         interactive = False
         try:
@@ -9903,9 +9924,35 @@ class Handler(BaseHTTPRequestHandler):
                         "</head>", "<style>.lan-view :is(#extraSaveBtn,#cameraConfigSaveBtn,"
                         "#cameraUnlinkBtn,#timelineLive,[data-idle-review]){display:none!important}"
                         "</style></head>")
+                elif EXTRA_ACCOUNTS and self.client_address[0] == "127.0.0.1":
+                    if state.account != 1:
+                        prefix = f"/accounts/{state.account}"
+                        page = page.replace("/api/", prefix + "/api/")
+                        for key in ("smartthings_sensor_dashboard_", "stTimelineDelayThresholdSeconds"):
+                            page = page.replace(key, f"account{state.account}_{key}")
+                    links = []
+                    for number, slot in ((1, STATE), *EXTRA_ACCOUNTS.items()):
+                        url = "/" if number == 1 else f"/accounts/{number}/"
+                        label = "기본 계정 1" if number == 1 else f"계정 {number}"
+                        css = "pill good" if slot is state else "pill"
+                        links.append(
+                            f'<a class="{css}" href="{url}">{label} · '
+                            f'<span id="accountStatus{number}">{html.escape(slot.archive_status)}</span></a>'
+                        )
+                    nav = '<nav class="statusbar" aria-label="SmartThings 계정">' + "".join(links) + "</nav>"
+                    page = page.replace('<div id="status"', nav + '<div id="status"', 1)
                 return self.send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
             if p.path == "/api/status":
-                return self.send_json(state.status())
+                result = state.status()
+                result["account"] = state.account
+                if self.client_address[0] == "127.0.0.1":
+                    result["additionalAccounts"] = [
+                        {"account": n, "archiveStatus": slot.archive_status, "inventoryLoaded": slot.inventory is not None,
+                         "rawCsvPendingSyncDates": sorted(str(d) for d in slot.raw_archive_pending_sync_dates.copy()),
+                         "registered": slot.resume_cli.is_file() or slot.inventory is not None}
+                        for n, slot in ((1, STATE), *EXTRA_ACCOUNTS.items()) if slot is not state
+                    ]
+                return self.send_json(result)
 
             if p.path == "/api/report-extra":
                 return self.send_json(state.load_report_extra())
@@ -10148,7 +10195,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.headers.get("X-Presence-LAN") == "1":
             return self.send_json({"error": "저장은 서버 PC에서만 가능합니다."}, 403)
-        p = urlparse(self.path)
+        state, p = self.account_route(urlparse(self.path))
+        if state is None:
+            return self.send_json({"error": "Not Found"}, 404)
         try:
             if p.path == "/api/presence-timeline/recording":
                 try:
@@ -10167,7 +10216,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("invalid device list")
                 except ValueError as e:
                     raise DashboardError("실시간 측정 요청 형식이 올바르지 않습니다.") from e
-                return self.send_json(STATE.start_timeline_recording(job_id, device_id, device_ids))
+                return self.send_json(state.start_timeline_recording(job_id, device_id, device_ids))
 
             if p.path == "/api/idle-event-review":
                 try:
@@ -10177,7 +10226,7 @@ class Handler(BaseHTTPRequestHandler):
                     obj = json.loads(self.rfile.read(length).decode("utf-8"))
                 except ValueError as e:
                     raise DashboardError("오탐 판정의 저장 형식이 올바르지 않습니다.") from e
-                return self.send_json(STATE.save_idle_event_review(obj))
+                return self.send_json(state.save_idle_event_review(obj))
 
             if p.path == "/api/camera-config":
                 try:
@@ -10191,7 +10240,7 @@ class Handler(BaseHTTPRequestHandler):
                     obj = json.loads(raw.decode("utf-8"))
                 except Exception as e:
                     raise DashboardError("카메라 설정 JSON 형식 오류") from e
-                return self.send_json(STATE.save_camera_config(obj))
+                return self.send_json(state.save_camera_config(obj))
 
             if p.path == "/api/report-extra":
                 try:
@@ -10207,7 +10256,7 @@ class Handler(BaseHTTPRequestHandler):
                     obj = json.loads(raw.decode("utf-8"))
                 except Exception as e:
                     raise DashboardError("추가자료 JSON 형식 오류") from e
-                return self.send_json(STATE.save_report_extra(obj))
+                return self.send_json(state.save_report_extra(obj))
             return self.send_json({"error": "Not Found"}, 404)
         except DashboardError as e:
             return self.send_json({"error": str(e)}, 400)
@@ -10232,6 +10281,7 @@ def free_port(host: str, start: int) -> int:
 
 
 STATE = State(False)
+EXTRA_ACCOUNTS: dict[int, State] = {}
 
 
 def main():
@@ -10266,12 +10316,19 @@ def main():
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     STATE.start_raw_archive_scheduler()
+    if not a.demo and a.host in ("127.0.0.1", "localhost"):
+        for number in (2, 3):
+            slot = State(account=number)
+            EXTRA_ACCOUNTS[number] = slot
+            slot.start_raw_archive_scheduler(delay=(number - 1) * 10)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        STATE.raw_archive_scheduler_stop.set()
+        for slot in (STATE, *EXTRA_ACCOUNTS.values()):
+            slot.raw_archive_scheduler_stop.set()
+            slot.archive_wake.set()
         srv.server_close()
 
 

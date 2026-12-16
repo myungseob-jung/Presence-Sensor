@@ -2,6 +2,7 @@
   "serverIp": "192.168.1.10",
   "webPort": 28474,
   "allowedNetwork": "192.168.1.0/24",
+  "allowedClients": [],
   "interfaceAlias": "Ethernet",
   "nginxPath": "nginx\\nginx.exe"
 }

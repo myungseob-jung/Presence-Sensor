@@ -9,6 +9,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $app = Join-Path $PSScriptRoot 'smartthings_sensor_dashboard.py'
 $url = "http://127.0.0.1:$Port"
+if ($Mode -eq 'Startup' -and !$Demo -and $Port -eq 8765) {
+    try {
+        Start-Process "$PSHOME\powershell.exe" -WindowStyle Normal -ArgumentList (
+            '-NoLogo -NoProfile -ExecutionPolicy Bypass -File "{0}\dashboard_monitor.ps1"' -f $PSScriptRoot
+        )
+    } catch { Write-Warning $_.Exception.Message }
+}
 
 function Get-DashboardHealth {
     try {

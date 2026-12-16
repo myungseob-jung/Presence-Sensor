@@ -92,6 +92,45 @@ def check_paging_and_priority():
         state._yield_to_reports(lambda: None)
 
 
+def check_rate_limit():
+    state = app.State()
+    state.inventory = state.demo_inventory()
+    device = state.inventory["devices"][0]
+    state.inventory["devices"] = [device]
+    device_id = app.did(device)
+    end = datetime.now(app.KST).replace(second=0, microsecond=0)
+    start = end - timedelta(hours=1)
+    state.history_refresh_db = state.raw_csv_fallback_dir / "test.sqlite3"
+    state._save_raw_history({device_id: [dict(deviceId=device_id, time=start.isoformat(),
+        component="main", capability="presenceSensor", attribute="presence", value="present")]}, start, end)
+    args = (device["locationId"], "__ALL__", start.isoformat()[:16], end.isoformat()[:16], 100)
+    limited = app.DashboardError("status 429 Too Many Requests, retry in 60000 millis")
+    with patch.object(state, "_run_json", side_effect=[limited, []]) as cli, \
+            patch.object(app.time, "sleep", side_effect=AssertionError("blocking report")):
+        for _ in range(2):
+            report = state.build_report(*args).report
+            assert "429" in report["queryDetail"] and report["warning"]
+            assert report["rawEventCount"] == 1 and report["queryMode"] == "archive"
+        assert cli.call_count == 1 and not state.history_cache
+        assert state.history_retry_at > app.time.monotonic() + 59
+        assert app.State(account=2).history_retry_at == 0
+        state.history_retry_at = 0
+        state.last_api_call_at = 0
+        assert state._device_history_page(device, end, 300) == []
+
+    def wait(seconds):
+        assert not state.api_lock.locked()
+        state.history_retry_at = 0
+        state.last_api_call_at = 0
+
+    state.last_api_call_at = 0
+    with patch.object(state, "_run_json", side_effect=[limited, []]) as cli, \
+            patch.object(app.time, "sleep", side_effect=wait):
+        assert state._device_history_page(device, end, 300, background=True,
+                                          check_connection=lambda: None) == []
+        assert cli.call_count == 2
+
+
 def check_long_ranges():
     state = app.State()
     state.inventory = state.demo_inventory()
@@ -190,6 +229,9 @@ if __name__ == "__main__":
             patch.object(app, "RAW_CSV_FALLBACK_DIR", Path(folder)), patch.object(app, "log_error"):
         check_archive()
         check_paging_and_priority()
+    with TemporaryDirectory() as folder, patch.object(app, "RAW_CSV_DIR", None), \
+            patch.object(app, "RAW_CSV_FALLBACK_DIR", Path(folder)):
+        check_rate_limit()
     with TemporaryDirectory() as folder, patch.object(app, "RAW_CSV_DIR", None), \
             patch.object(app, "RAW_CSV_FALLBACK_DIR", Path(folder)):
         check_long_ranges()

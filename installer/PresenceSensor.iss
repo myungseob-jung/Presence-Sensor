@@ -32,6 +32,7 @@ Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cr
 Source: "{#Payload}\raw_archive_config.example.json"; DestDir: "{app}"; DestName: "raw_archive_config.json"; Flags: onlyifdoesntexist
 
 [Icons]
+Name: "{group}\Presence Sensor Live Monitor"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\dashboard_monitor.ps1"""; WorkingDir: "{app}"
 Name: "{group}\{#DashboardName}"; Filename: "{app}\run_dashboard.bat"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#DashboardName}"; Filename: "{app}\run_dashboard.bat"; WorkingDir: "{app}"; Tasks: desktopicon
 

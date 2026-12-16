@@ -28,10 +28,17 @@ if (!(Test-PrivateIPv4 $ip) -or $port -lt 1024 -or $port -gt 65535 -or $port -eq
     $parts.Count -ne 2 -or !(Test-PrivateIPv4 $parts[0]) -or $parts[1] -notmatch '^(1[6-9]|2[0-9]|3[0-2])$') {
     throw 'Check private IPv4 address, adapter, web port and /16 to /32 LAN range in .lan/config.json.'
 }
+$addresses = @($network)
+foreach ($client in $config.allowedClients) {
+    if ($client -isnot [string] -or !(Test-PrivateIPv4 $client)) {
+        throw 'allowedClients must contain individual private IPv4 addresses.'
+    }
+    if ($client -notin $addresses) { $addresses += $client }
+}
 if ($Action -eq 'Firewall') {
     $scope = @{
         Name=$rule; Direction='Inbound'; Action='Allow'; Program=$Nginx; Protocol='TCP'
-        LocalPort=$port; LocalAddress=$ip; RemoteAddress=$network; InterfaceAlias=$adapter; Profile='Any'
+        LocalPort=$port; LocalAddress=$ip; RemoteAddress=$addresses; InterfaceAlias=$adapter; Profile='Any'
     }
     if (Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue) {
         Set-NetFirewallRule @scope -Enabled True
@@ -55,7 +62,8 @@ try {
         return
     }
     $template = Get-Content -LiteralPath "$PSScriptRoot\presence-nginx.conf" -Raw -Encoding UTF8
-    $rendered = $template.Replace('__IP__',$ip).Replace('__PORT__',"$port").Replace('__NETWORK__',$network)
+    $allowRules = $addresses -join ";`r`n        allow "
+    $rendered = $template.Replace('__IP__',$ip).Replace('__PORT__',"$port").Replace('__NETWORK__',$allowRules)
     $candidate = "check-$PID.conf"
     try {
         [IO.File]::WriteAllText((Join-Path $base $candidate),$rendered,[Text.UTF8Encoding]::new($false))
