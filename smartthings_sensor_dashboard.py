@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 import holidays
 
 APP_TITLE = "SmartThings 재실 센서 모니터"
-APP_VERSION = "0.1.38"
+APP_VERSION = "0.1.39"
 DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
 LIVE_HISTORY_RETENTION = timedelta(days=7)
@@ -62,6 +62,7 @@ IDLE_REVIEW_DB = BASE_DIR / "idle_event_reviews.sqlite3"
 HISTORY_REFRESH_DB = BASE_DIR / "history_refresh_cache.sqlite3"
 HISTORY_REFRESH_OVERLAP = timedelta(minutes=2)
 RAW_ARCHIVE_CONFIG_FILE = BASE_DIR / "raw_archive_config.json"
+RESUME_CLI = BASE_DIR / ".resume-smartthings"
 RAW_CSV_FALLBACK_DIR = BASE_DIR / "Raw CSV"
 RAW_CSV_DIR: Path | None = None
 RAW_ARCHIVE_CACHE_BYTES = 32 * 1024 * 1024
@@ -386,6 +387,7 @@ class ReportSnapshot:
     report: dict[str, Any]
     raw_rows: list[dict[str, Any]]
     history: dict[str, list[dict[str, Any]]]
+    archive_revision: int = 0
 
 
 @dataclass
@@ -463,9 +465,11 @@ class State:
         self.raw_archive_day_cache: dict[Path, RawArchiveDay] = {}
         self.raw_archive_scheduler_stop = threading.Event()
         self.raw_archive_scheduler_started = False
-        self.raw_archive_daily_inflight: set[tuple[str, str]] = set()
-        self.raw_archive_last_capture: dict[tuple[str, str], date] = {}
-        self.raw_archive_last_attempt: dict[tuple[str, str], datetime] = {}
+        self.archive_cursors: dict[str, datetime] = {}
+        self.archive_revision = 0
+        self.archive_status = "CLI 연결 대기"
+        self.archive_wake = threading.Event()
+        self.login_lock = threading.Lock()
         self.raw_archive_pending_sync_dates: set[date] = set()
         self.raw_archive_last_storage = ""
         self.lock = threading.RLock()
@@ -518,6 +522,7 @@ class State:
             "rawCsvConfigPath": str(RAW_ARCHIVE_CONFIG_FILE),
             "rawCsvFallbackPath": str(RAW_CSV_FALLBACK_DIR),
             "rawCsvLastStorage": last_storage,
+            "archiveStatus": self.archive_status,
             "rawCsvPendingSyncDates": pending_sync_dates,
         }
 
@@ -580,6 +585,14 @@ class State:
 
     def logout(self) -> dict[str, Any]:
         """SmartThings CLI session logout + dashboard session/cache reset."""
+        if not self.login_lock.acquire(blocking=False):
+            raise DashboardError("SmartThings 연결이 진행 중입니다.")
+        try:
+            return self._logout()
+        finally:
+            self.login_lock.release()
+
+    def _logout(self) -> dict[str, Any]:
         cli_message = "로그아웃 완료"
 
         if not self.demo and self.cli:
@@ -602,7 +615,14 @@ class State:
 
     def _clear_session(self, *, clear_saved_history: bool = False) -> None:
         with self.lock:
+            if clear_saved_history and not self.demo:
+                try:
+                    RESUME_CLI.unlink(missing_ok=True)
+                except OSError as exc:
+                    log_error("remove CLI resume flag", exc)
             self.inventory = None
+            self.archive_cursors.clear()
+            self.archive_status = "CLI 연결 대기"
             for _, view in self.lan_views.values():
                 view.report_generation += 1
             self.lan_views.clear()
@@ -627,6 +647,14 @@ class State:
                     log_error("clear saved SmartThings history cache", e)
 
     def load_inventory(self, force_login: bool = False) -> dict[str, Any]:
+        if not self.login_lock.acquire(blocking=False):
+            raise DashboardError("서버 PC에서 SmartThings 연결이 진행 중입니다.")
+        try:
+            return self._load_inventory(force_login)
+        finally:
+            self.login_lock.release()
+
+    def _load_inventory(self, force_login: bool) -> dict[str, Any]:
         if self.demo:
             inv = self.demo_inventory()
             with self.lock:
@@ -718,6 +746,12 @@ class State:
             if self.inventory is not None and inv != self.inventory:
                 self._clear_session()
             self.inventory = inv
+            self.archive_status = "자동 수집 준비"
+            try:
+                RESUME_CLI.touch()
+            except OSError as exc:
+                log_error("save CLI resume flag", exc)
+            self.archive_wake.set()
         return inv
 
     def _extract_capabilities(self, obj: dict[str, Any]) -> set[str]:
@@ -1440,6 +1474,7 @@ class State:
         end: datetime,
         *,
         cached_days: dict[date, dict[str, dict[str, Any]]] | None = None,
+        missing_days: set[date] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         archived = {device_id: [] for device_id in device_ids}
         current_date = start.date()
@@ -1474,6 +1509,8 @@ class State:
                             f"Raw CSV 파일을 확인할 수 없습니다: {path.name}"
                         ) from e
 
+            if not day_events and missing_days is not None:
+                missing_days.add(current_date)
             for event in day_events.values():
                 device_id = did(event)
                 if device_id not in archived:
@@ -1490,6 +1527,7 @@ class State:
         start: datetime,
         end: datetime,
         per_device_limit: int,
+        missing_days: set[date] | None = None,
     ) -> tuple[dict[str, list[dict[str, Any]]], int]:
         with self.raw_archive_lock:
             current = self._history_range_view(data, start, end, per_device_limit)
@@ -1499,13 +1537,14 @@ class State:
                 start,
                 end,
                 cached_days=cached_days,
+                missing_days=missing_days,
             )
-            merged = self._history_range_view(
-                self._merge_history_data(current, archived),
-                start,
-                end,
-                per_device_limit,
-            )
+            # The limit controls CLI work only. Never evict older CSV events
+            # when the live window already fills the per-device allowance.
+            merged = {}
+            for device_id, rows in archived.items():
+                combined = rows + current[device_id]
+                merged[device_id] = self._trim_device_events(combined, len(combined))
         current_identities = {
             device_id: {
                 self._event_identity(event)
@@ -1521,97 +1560,72 @@ class State:
         )
         return merged, restored
 
-    def _mark_raw_archive_capture_if_covered(
-        self,
-        location_id: str,
-        room_id: str,
-        start: datetime,
-        end: datetime,
-        now: datetime | None = None,
-    ) -> None:
-        now = now or datetime.now(KST)
-        if (
-            start > end - LIVE_HISTORY_RETENTION
-            or end < now - timedelta(hours=6)
-            or end > now + timedelta(minutes=5)
-        ):
-            return
-
-        key = (location_id, room_id)
-        with self.lock:
-            self.raw_archive_last_capture[key] = now.date()
-
     def _report_query_running(self) -> bool:
         return any(job.get("status") in ("queued", "running") and not job.get("superseded")
                    for job in self.jobs.values())
 
-    def _capture_daily_raw_history_if_due(
-        self,
-        now: datetime | None = None,
-    ) -> None:
-        now = now or datetime.now(KST)
-        if now.hour < 3:
-            return
-
+    def _capture_raw_history(self, now: datetime | None = None) -> None:
+        end = now or datetime.now(KST)
         with self.lock:
-            snapshot = self.active_report
-            if snapshot is None or self._report_query_running():
+            inventory = self.inventory
+            if self.demo or not inventory:
                 return
+            devices = {did(d): d for d in inventory["devices"] if did(d)}
+            cursors = self.archive_cursors.copy()
+            self.archive_status = f"자동 수집 중 · {len(devices)}대"
 
-            report = snapshot.report
-            location_id = str(report.get("selectedLocationId") or "")
-            room_id = str(report.get("selectedRoomId") or "")
-            if not location_id or not room_id:
-                return
+        def check_session() -> None:
+            if self.inventory is not inventory or self.raw_archive_scheduler_stop.is_set():
+                raise ArchiveCaptureDeferred
 
-            key = (location_id, room_id)
-            if (
-                self.raw_archive_last_capture.get(key) == now.date()
-                or key in self.raw_archive_daily_inflight
-            ):
-                return
+        # Keep a separate watermark for each device. A failed fetch or disk write
+        # must not advance it. Re-read an overlap for delayed SmartThings events.
+        earliest = end - LIVE_HISTORY_RETENTION
+        collected = {}
+        failures = 0
+        for device_id, device in devices.items():
+            check_session()
+            start = max(earliest, cursors.get(device_id, earliest) - HISTORY_REFRESH_OVERLAP)
+            if start >= end:
+                start = earliest
+            try:
+                cursor = end
+                events = []
+                while cursor > start:
+                    check_session()
+                    batch = self.fetch_device_histories(
+                        [device], start, cursor, per_device_limit=MAX_DEVICE_HISTORY,
+                        first_page_limit=300, page_options={"check_connection": check_session},
+                    )[device_id]
+                    events.extend(batch)
+                    if len(batch) < MAX_DEVICE_HISTORY:
+                        break
+                    # Continue beyond the interactive report's size limit.
+                    oldest = min(evt_time(event) for event in batch)
+                    if oldest >= cursor:
+                        raise DashboardError("Raw CSV 이력 조회 시각이 갱신되지 않았습니다.")
+                    cursor = oldest
+                collected[device_id] = events
+            except ArchiveCaptureDeferred:
+                raise
+            except Exception as exc:
+                failures += 1
+                log_error("automatic raw history device", exc)
 
-            last_attempt = self.raw_archive_last_attempt.get(key)
-            if last_attempt and now - last_attempt < timedelta(minutes=30):
-                return
-
-            self.raw_archive_last_attempt[key] = now
-            self.raw_archive_daily_inflight.add(key)
-
-        def check_report_priority(*_args) -> None:
-            with self.lock:
-                if self.active_report is not snapshot or self._report_query_running():
-                    raise ArchiveCaptureDeferred
-
-        try:
-            devices, _, _ = self._select_devices(location_id, room_id)
-            if not devices:
-                raise DashboardError("Raw CSV 일일 보관 대상 장치가 없습니다.")
-
-            end = now.replace(second=0, microsecond=0)
-            start = end - LIVE_HISTORY_RETENTION
-            data = self.fetch_device_histories(
-                devices,
-                start,
-                end,
-                per_device_limit=MAX_DEVICE_HISTORY,
-                progress_cb=check_report_priority,
-                page_options={"check_connection": check_report_priority},
+        with self.raw_archive_lock:
+            check_session()
+            saved = self._save_raw_history(collected, earliest, end)
+        with self.lock:
+            check_session()
+            if saved:
+                self.archive_revision += 1
+                for _, view in self.lan_views.values():
+                    view.archive_revision = self.archive_revision
+            self.archive_cursors.update(dict.fromkeys(collected, end))
+            self.archive_status = (
+                f"자동 수집 {end:%m-%d %H:%M} · {len(collected)}/{len(devices)}대"
+                + (f" · {failures}대 재시도 예정" if failures else "")
             )
-            check_report_priority()
-            with self.raw_archive_lock:
-                self._save_raw_history(data, start, end)
-
-            with self.lock:
-                self.raw_archive_last_capture[key] = now.date()
-        except ArchiveCaptureDeferred:
-            with self.lock:
-                self.raw_archive_last_attempt.pop(key, None)
-        except Exception as e:
-            log_error("daily raw history archive", e)
-        finally:
-            with self.lock:
-                self.raw_archive_daily_inflight.discard(key)
 
     def start_raw_archive_scheduler(self) -> None:
         if self.demo:
@@ -1622,14 +1636,25 @@ class State:
             self.raw_archive_scheduler_started = True
 
         def run() -> None:
-            while not self.raw_archive_scheduler_stop.wait(60):
-                self._capture_daily_raw_history_if_due()
+            if self.cli and RESUME_CLI.is_file() and self.inventory is None:
+                try:
+                    self.load_inventory()
+                except Exception as exc:
+                    log_error("resume SmartThings CLI", exc)
+                    if not self.inventory:
+                        self.archive_status = "CLI 자동 연결 실패 · 서버 PC에서 연결하세요"
+            while not self.raw_archive_scheduler_stop.is_set():
+                self.archive_wake.wait(300)
+                self.archive_wake.clear()
+                try:
+                    self._capture_raw_history()
+                except ArchiveCaptureDeferred:
+                    continue
+                except Exception as exc:
+                    log_error("automatic raw history", exc)
+                    self.archive_status = "자동 수집 실패 · 5분 후 재시도"
 
-        threading.Thread(
-            target=run,
-            name="raw-history-archive",
-            daemon=True,
-        ).start()
+        threading.Thread(target=run, name="raw-history-archive", daemon=True).start()
 
     def _filter_history_to_range(
         self,
@@ -2151,6 +2176,8 @@ class State:
         if progress_cb:
             progress_cb(0, 1, "Device History 조회범위 확인 중")
 
+        warning = ""
+        missing_days = set()
         live_start = start if self.demo else max(start, self._live_history_cutoff())
         if live_start >= end:
             data = {did(device): [] for device in devices}
@@ -2172,25 +2199,39 @@ class State:
                 if isinstance(e, DashboardError) and str(e) == "SUPERSEDED":
                     raise
                 log_error("get_history_with_incremental_cache", e)
-                raise DashboardError(f"Device History 조회 실패: {e}") from e
+                if self.demo:
+                    raise
+                with self.raw_archive_lock:
+                    data = self._load_raw_history({did(d) for d in devices}, start, end,
+                                                  missing_days=missing_days)
+                if not any(data.values()):
+                    raise DashboardError("Device History 조회 실패 · 보관된 Raw CSV가 없습니다.") from e
+                query_mode = "archive"
+                query_detail = "CLI 조회 실패 · 보관 Raw CSV 조회"
+                warning = "CLI 조회 실패로 Raw CSV만 표시합니다. 일부 기록이 누락될 수 있습니다."
             if live_start > start:
                 query_detail += " · 최근 7일 이전은 Raw CSV 조회"
 
         raw_archive_restored_count = 0
-        warning = ""
-        if not self.demo:
+        cli_counts = {} if warning else {key: len(rows) for key, rows in data.items()}
+        if warning:
+            data = {key: self._trim_device_events(rows, len(rows)) for key, rows in data.items()}
+            raw_archive_restored_count = sum(map(len, data.values()))
+        elif not self.demo:
             try:
                 data, raw_archive_restored_count = self._archive_and_merge_history(
-                    data, start, end, limit
+                    data, start, end, limit, missing_days=missing_days
                 )
             except (DashboardError, OSError) as e:
                 log_error("raw history archive", e)
                 warning = "Raw CSV 보관·복원에 실패해 보관 이력을 포함하지 못했습니다."
-            else:
-                if not comparison:
-                    self._mark_raw_archive_capture_if_covered(location_id, room_id, start, end)
         if raw_archive_restored_count or (live_start > start and not warning):
             query_detail += f" · Raw CSV 복원 {raw_archive_restored_count}건"
+        archive_end = end if query_mode == "archive" else live_start
+        gaps = [day.isoformat() for day in sorted(missing_days)
+                if datetime.combine(day, datetime.min.time(), KST) < archive_end]
+        if gaps:
+            warning = (warning + " · " if warning else "") + "Raw CSV 기록 없음: " + ", ".join(gaps)
 
         camera_ids = {
             did(d) for d in devices
@@ -2299,6 +2340,7 @@ class State:
                 "location": location_name,
                 "room": room,
                 "eventFetched": len(evs),
+                "cliEventCount": cli_counts.get(device_id, 0),
                 "truncated": len(evs) >= limit,
                 "counts": dict(c),
             })
@@ -2373,14 +2415,15 @@ class State:
             "queryMode": query_mode,
             "queryDetail": query_detail,
             "rawArchiveRestoredCount": raw_archive_restored_count,
+            "rawArchiveMissingDates": gaps,
             "errors": errors,
             "generatedAt": datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
             "warning": warning,
         }
         # Comparison uses event counts. Health comes from the current report.
-        if not comparison:
+        if not comparison and query_mode != "archive":
             self.attach_health_to_report(report, force=False)
-        return ReportSnapshot(report, raw_rows, data)
+        return ReportSnapshot(report, raw_rows, data, self.archive_revision)
 
     @staticmethod
     def _room_report_cache_key(
@@ -2515,7 +2558,8 @@ class State:
                     old_job["superseded"] = True
                     old_job["message"] = "새 Room 선택으로 이전 조회 중단"
 
-            if cached is not None and not cached.report.get("warning"):
+            if (cached is not None and cached.archive_revision == self.archive_revision
+                    and not cached.report.get("warning")):
                 self.active_report = cached
                 result = dict(cached.report)
                 result["queryMode"] = "cache"
@@ -6142,13 +6186,16 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
   <div class="field"><label>시작 일시</label><input id="start" type="datetime-local" step="60"></div>
   <div class="field end-datetime-field"><label>종료 일시</label><input id="end" type="datetime-local" step="60">
     <div class="test-period-inline"><span id="testPeriodText">테스트기간 -</span></div></div>
-  <div class="field" style="min-width:120px"><label for="limit">Device 상한 <span id="limitUsage" class="limit-usage" aria-live="polite">사용량 -</span></label><input id="limit" type="number" min="100" max="5000" step="100" value="2000"></div>
+  <div class="field" style="min-width:120px"><label for="limit">CLI 장치별 상한 <span id="limitUsage" class="limit-usage" aria-live="polite">사용량 -</span></label><input id="limit" type="number" min="100" max="5000" step="100" value="2000"></div>
   <button id="connect" class="ghost" onclick="connect()">연결 / 로그인</button>
   <button id="autoLogin" class="ghost" onclick="autoLoginConnect()">자동로그인</button>
   <button id="logoutBtn" class="ghost" onclick="logoutSmartThings()">로그아웃 / 계정전환</button>
   <button id="run" class="primary" onclick="startReport()">리포트 조회</button>
   <button class="ghost" onclick="setRange(0)">오늘</button>
-  <button class="ghost" onclick="setRange(6)">7일</button>
+  <button class="ghost" onclick="setRange(7)">7일</button>
+  <button class="ghost" onclick="setRange(10)">10일</button>
+  <button class="ghost" onclick="setRange(20)">20일</button>
+  <button class="ghost" onclick="setRange(30)">30일</button>
  </div>
  <div class="report-actions">
   <a id="reportHtmlBtn" class="btn ghost" href="#" onclick="openReportHtml();return false;">Report HTML</a>
@@ -6735,7 +6782,7 @@ async function status(){
   try{
     const s=await getJSON("/api/status");
     if(s.lan){
-      $("status").textContent="사내망 조회 전용 · V"+s.appVersion;
+      $("status").textContent="사내망 조회 전용 · V"+s.appVersion+" · "+s.archiveStatus;
       return;
     }
     const pendingDates=Array.isArray(s.rawCsvPendingSyncDates)?s.rawCsvPendingSyncDates:[];
@@ -6745,12 +6792,15 @@ async function status(){
         ? "Raw CSV 네트워크 저장"
         : s.rawCsvNetworkConfigured
           ? "Raw CSV 네트워크 경로 설정"
-          : "Raw CSV 로컬 저장 · 경로 설정 필요";
+          : "Raw CSV 로컬 저장";
     const rawCsvTitle=s.rawCsvLastStorage==="fallback"
       ? `${s.rawCsvFallbackPath}\nNAS 동기화 대기 날짜: ${pendingDates.join(", ")}`
-      : s.rawCsvNetworkConfigured?s.rawCsvPath:s.rawCsvConfigPath;
-    const rawCsvPill=s.demo?"":`<span class="pill" title="${esc(rawCsvTitle)}">${rawCsvLabel}</span>`;
-    $("status").innerHTML=`<span id="serverPill" class="pill good">서버 연결</span><span class="pill good">CLI 정상</span><span class="pill">앱 V${esc(s.appVersion)}</span><span class="pill">CLI ${esc(s.cliVersion||"-")}</span><span class="pill">${esc(s.cliPath||"-")}</span><span class="pill">${s.inventoryLoaded?"장소/장치 로드됨":"목록 미로드"}</span>${rawCsvPill}`;
+      : s.rawCsvPath;
+    const rawCsvPill=s.demo?"":`<span class="pill" title="${esc(rawCsvTitle)}">${rawCsvLabel} · ${esc(s.archiveStatus)}</span>`;
+    $("status").innerHTML=`<span id="serverPill" class="pill good">서버 연결</span><span class="pill">앱 V${esc(s.appVersion)}</span><span class="pill">CLI ${esc(s.cliVersion||"-")}</span><span class="pill">${esc(s.cliPath||"-")}</span><span class="pill">${s.inventoryLoaded?"장소/장치 로드됨":"목록 미로드"}</span>${rawCsvPill}`;
+    if(s.inventoryLoaded&&!inventory&&!$("autoLogin").disabled){
+      await applyInventory(await getJSON("/api/inventory/current"),"서버 목록 복원");
+    }
   }catch(e){
     const old=$("status").innerHTML;
     if(old){
@@ -6977,11 +7027,11 @@ function updateDeviceLimitUsage(report=lastReportResult){
     return;
   }
   const maxEvents=(report.devices||[]).reduce((max,device)=>{
-    const count=Number(device.eventFetched??device.counts?.total)||0;
+    const count=Number(device.cliEventCount??device.eventFetched??device.counts?.total)||0;
     return Math.max(max,count);
   },0);
   output.textContent=`사용량 ${((maxEvents/limit)*100).toFixed(1)}%`;
-  output.title=`최다 사용 Device 조회 이벤트 ${maxEvents.toLocaleString()}건 / 상한 ${limit.toLocaleString()}건`;
+  output.title=`장치별 CLI 조회 최대 ${maxEvents.toLocaleString()}건 / 상한 ${limit.toLocaleString()}건 · Raw CSV 복원 제외`;
 }
 let chartRequestSeq=0;
 let fluctuationData=null;
@@ -9232,7 +9282,7 @@ function setupRawFilters(r){
     sel.value=r.devices[0].deviceId;
   }
 
-  $("rawCount").textContent=`전체 ${r.rawEventCount||0}건 · Device상한 ${r.limitPerDevice||DEFAULT_DEVICE_LIMIT}`;
+  $("rawCount").textContent=`전체 ${r.rawEventCount||0}건 · CLI 장치별 상한 ${r.limitPerDevice||DEFAULT_DEVICE_LIMIT}건 · CSV 복원 ${r.rawArchiveRestoredCount||0}건`;
   updateRawTypeButton();
   lastReportResult=r;
   updateDeviceLimitUsage(r);
@@ -9617,6 +9667,7 @@ updateTestPeriod();
 if(lanView)autoLoginConnect();
 else restoreAfterBrowserRefresh();
 setInterval(heartbeat,5000);
+setInterval(status,30000);
 </script></body></html>
 '''
 
@@ -9731,7 +9782,8 @@ class Handler(BaseHTTPRequestHandler):
                 if p.path in ("/api/connect", "/api/logout"):
                     return self.send_json({"error": "계정 관리는 서버 PC에서만 가능합니다."}, 403)
                 if p.path == "/api/status":
-                    return self.send_json({"lan": True, "appVersion": APP_VERSION})
+                    return self.send_json({"lan": True, "appVersion": APP_VERSION,
+                                           "archiveStatus": STATE.archive_status})
                 if p.path == "/api/health":
                     return self.send_json({"ok": True, "lan": True})
             state = self.lan_view() if lan else STATE

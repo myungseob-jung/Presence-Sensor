@@ -1,6 +1,7 @@
 # Local SmartThings settings and report data
 /camera_room_map.json
 /raw_archive_config.json
+/.resume-smartthings
 /idle_event_reviews.sqlite3*
 /history_refresh_cache.sqlite3*
 /report_extra.json

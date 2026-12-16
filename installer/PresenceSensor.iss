@@ -30,7 +30,6 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 [Files]
 Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#Payload}\raw_archive_config.example.json"; DestDir: "{app}"; DestName: "raw_archive_config.json"; Flags: onlyifdoesntexist
-Source: "{#Payload}\raw_archive_config.example.json"; DestDir: "{app}"; DestName: "raw_archive_config.json"; Flags: onlyifdoesntexist
 
 [Icons]
 Name: "{group}\{#DashboardName}"; Filename: "{app}\run_dashboard.bat"; WorkingDir: "{app}"
