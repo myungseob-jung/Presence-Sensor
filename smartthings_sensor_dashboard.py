@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import ipaddress
 import csv
 import io
 import json
@@ -39,7 +40,11 @@ from zoneinfo import ZoneInfo
 import holidays
 
 APP_TITLE = "SmartThings 재실 센서 모니터"
-APP_VERSION = "0.1.54"
+APP_VERSION = "0.1.62"
+SERVER_PORT = 8765
+CAMERA_CLIP_DIR_NAME = "카메라 영상"
+CAMERA_CLIP_DEFAULT_DURATION = 10
+CAMERA_CLIP_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
 LIVE_HISTORY_RETENTION = timedelta(days=7)
@@ -112,7 +117,12 @@ MAX_CAMERA_TOLERANCE_SECONDS = 600
 CAMERA_ENTRY_TOLERANCE_FIELDS = ("entryBeforeSeconds", "entryAfterSeconds")
 CAMERA_EXIT_TOLERANCE_FIELDS = ("exitBeforeSeconds", "exitAfterSeconds")
 CAMERA_TOLERANCE_FIELDS = CAMERA_ENTRY_TOLERANCE_FIELDS + CAMERA_EXIT_TOLERANCE_FIELDS
-CAMERA_CAPS = {"cameraevent", "imagecapture", "videocapture", "videocapture2", "videostream"}
+CAMERA_RULES = {
+    "primary": "기준 카메라 우선",
+    "any": "하나라도 사람 감지 시 재실",
+    "all": "전체 카메라 일치 시 재실",
+}
+CAMERA_CAPS = {"cameraevent", "imagecapture", "videocapture", "videocapture2", "videostream", "webrtc"}
 CAMERA_PRESENT_RULES = {
     "entry_window": ("정탐", "카메라 입실 허용 시간 이내"),
     "exit_window": ("정탐", "카메라 퇴실 전환 허용 시간 이내"),
@@ -322,6 +332,10 @@ def lid(x: dict[str, Any]) -> str:
     return str(x.get("locationId") or x.get("id") or "")
 
 
+def parse_dt(raw: Any) -> datetime | None:
+    return evt_time({"time": raw}) if raw else None
+
+
 def evt_time(e: dict[str, Any]) -> datetime | None:
     raw = e.get("time") or e.get("timestamp") or e.get("eventTime") or e.get("date")
     if raw is not None:
@@ -526,6 +540,8 @@ class State:
         self.report_dir = local(REPORT_DIR)
         self.report_extra_file = local(REPORT_EXTRA_FILE)
         self.camera_map_file = local(CAMERA_MAP_FILE)
+        self.camera_clip_dir = self.raw_csv_fallback_dir / CAMERA_CLIP_DIR_NAME
+        self.camera_clip_db = self.camera_clip_dir / "camera_clips.sqlite3"
 
     def set_storage_name(self, storage_name: str) -> None:
         if self.account == 1:
@@ -571,6 +587,12 @@ class State:
         self.raw_archive_pending_sync_dates: set[date] = set()
         self.raw_archive_last_storage = ""
         self.lock = threading.RLock()
+        self.live_connections = {}
+        self.clip_db_lock = threading.RLock()
+        self.clip_record_lock = threading.Lock()
+        self.clip_recorder_tokens: dict[str, dict[str, Any]] = {}
+        self.clip_attempted_events: set[tuple[str, str]] = set()
+        self.clip_watcher_started = False
 
     def status(self) -> dict[str, Any]:
         if self.demo:
@@ -721,6 +743,7 @@ class State:
                 except OSError as exc:
                     log_error("remove CLI resume flag", exc)
             self.inventory = None
+            self.live_connections.clear()
             self.archive_cursors.clear()
             self.archive_status = "CLI 연결 대기"
             for _, view in self.lan_views.values():
@@ -1759,6 +1782,7 @@ class State:
                     self.archive_status = "자동 수집 실패 · 5분 후 재시도"
 
         threading.Thread(target=run, name=f"raw-history-archive-{self.account}", daemon=True).start()
+        self.start_camera_clip_watcher()
 
     def _filter_history_to_range(
         self,
@@ -4126,7 +4150,8 @@ class State:
         requires_person = mode != "camera" or (
             reference is not None and self._camera_record_mode(reference, previous_camera_events, config) == "person"
         )
-        if reference is not None and (
+        can_fallback = config.get("auxCameraIds") and config.get("cameraRule", "primary") == "primary"
+        if reference is not None and not can_fallback and (
             not previous_camera_events or (
                 requires_person and not any(self._camera_event_class(event, strict_person=True) for event in previous_camera_events)
             )
@@ -4291,12 +4316,15 @@ class State:
         location_id = report["selectedLocationId"]
         config = self._camera_room_config(location_id, report["selectedRoomId"])
         reference_id = str(config.get("cameraDeviceId") or "")
-        reference = self._room_reference_camera(location_id, devices, reference_id)
         rows = report["devices"]
-        external_reference = reference is not None and reference_id not in by_id
-        if external_reference:
-            by_id[reference_id] = reference
-            rows = [*rows, {"deviceId": reference_id, "label": label(reference)}]
+        auxiliary = config.get("auxCameraIds", [])
+        external = set()
+        for key in [reference_id, *auxiliary]:
+            camera = self._room_reference_camera(location_id, devices, key)
+            if camera and key not in by_id:
+                external.add(key)
+                by_id[key] = camera
+                rows = [*rows, {"deviceId": key, "label": label(camera)}]
         lanes = []
         for row in rows:
             key = row["deviceId"]
@@ -4316,7 +4344,9 @@ class State:
                     "deviceId": key, "label": row["label"], "source": source,
                     "reference": key == reference_id, "truncated": bool(row.get("truncated")),
                     "room": str(device.get("roomName") or ""),
-                    "otherRoom": key == reference_id and external_reference,
+                    "otherRoom": key in external,
+                    "cameraRule": config.get("cameraRule", "primary"),
+                    "auxiliary": key in auxiliary, "auxCount": len(auxiliary),
                 })
         lanes.sort(key=lambda lane: (not lane["reference"], lane["label"].casefold()))
         return lanes, by_id
@@ -4330,7 +4360,7 @@ class State:
             if requested - {lane["deviceId"] for lane in lanes}:
                 raise DashboardError("선택한 Room의 타임라인 장치를 찾을 수 없습니다.")
             lanes = [lane for lane in lanes if lane["deviceId"] in requested
-                     or (device_ids is None and lane["reference"])]
+                     or (device_ids is None and (lane["reference"] or lane.get("auxiliary")))]
         if not 0 < len(lanes) <= TIMELINE_LIVE_MAX_DEVICES:
             raise DashboardError(f"실시간 측정은 장치 1~{TIMELINE_LIVE_MAX_DEVICES}대를 선택하세요.")
         return lanes
@@ -4385,8 +4415,9 @@ class State:
             if any(len(events) >= limit for events in data.values()):
                 raise DashboardError("실시간 구간의 이벤트가 조회 상한에 도달했습니다. 리포트를 다시 조회하세요.")
         else:
-            external = next((lane for lane in lanes if lane["reference"] and lane["deviceId"] not in data), None)
-            if external and end > start:
+            for external in lanes:
+                if not external.get("otherRoom") or external["deviceId"] in data or end <= start:
+                    continue
                 camera_id = external["deviceId"]
                 limit = int(report.get("limitPerDevice") or DEFAULT_LIMIT)
                 try:
@@ -5001,6 +5032,595 @@ class State:
         return next((device for device in self._camera_candidates(location_id, room_devices)
                      if did(device) == camera_id), None)
 
+    def _send_video_command(self, device_id, command, args, capability="webrtc"):
+        payload = {"component": "main", "capability": capability, "command": command, "arguments": args}
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "command.json"
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                self._run_cli(["devices:commands", device_id, "-i", str(path)], 15)
+        except (OSError, DashboardError):
+            raise DashboardError("SmartThings 영상 명령 실패 · CLI 권한과 카메라 연결을 확인하세요.") from None
+
+    def _camera_controls(self, key, action, data, caps):
+        ptz = "mechanicalPanTiltZoom"
+        tracking = "motionTracking"
+        moves = {"left": ("panRelative", [-10]), "right": ("panRelative", [10]),
+                 "up": ("tiltRelative", [10]), "down": ("tiltRelative", [-10]),
+                 "home": ("setPanTiltZoom", [0, 0])}
+        if action in moves and ptz in caps:
+            command, args = moves[action]
+            self._send_video_command(key, command, args, ptz)
+            return {"ok": True}
+        try:
+            main = self._run_json(["devices:status", key, "-j"], 10)["components"]["main"]
+        except (KeyError, TypeError, DashboardError):
+            raise DashboardError("카메라 제어 상태를 확인하지 못했습니다.") from None
+        motor = main.get(ptz) or {}
+        targets = main.get(tracking) or {}
+
+        def value(group, field):
+            return (group.get(field) or {}).get("value")
+
+        presets = value(motor, "presets")
+        maximum = value(motor, "maxPresets")
+        motor_enabled = ptz in caps and {"pan", "tilt"}.issubset(value(motor, "supportedAttributes") or [])
+        preset_enabled = motor_enabled and isinstance(presets, list) and type(maximum) is int
+        preset_names = {p["id"]: p["label"] for p in presets} if preset_enabled else {}
+        free = next((i for i in range(1, min(maximum, 100)+1) if i not in preset_names), None) if preset_enabled else None
+        enabled = value(targets, "enabledTargets")
+        supported = value(targets, "supportedTargets") or []
+        can_track = (tracking in caps and isinstance(enabled, list)
+                     and any(t.get("targetType") == "person" for t in supported))
+        if action == "controls":
+            return {"motor": motor_enabled, "canAdd": free is not None and len(preset_names) < maximum,
+                    "presets": [{"id": i, "label": name} for i, name in preset_names.items()],
+                    "tracking": any(t.get("targetType") == "person" for t in enabled) if can_track else None}
+        if action == "tracking" and can_track and type(data.get("enabled")) is bool:
+            selected = [t for t in enabled if t.get("targetType") != "person"]
+            if data["enabled"]:
+                selected.append({"targetType": "person"})
+            self._send_video_command(key, "setTrackingTargets", [selected], tracking)
+        elif action == "preset" and type(data.get("preset")) is int and data["preset"] in preset_names:
+            self._send_video_command(key, "moveToPreset", [data["preset"]], ptz)
+        elif action == "savePreset" and free is not None and len(preset_names) < maximum:
+            name = str(data.get("label") or "").strip()
+            if not 1 <= len(name) <= 24 or name in preset_names.values():
+                raise DashboardError("중복되지 않는 프리셋 이름을 1~24자로 입력하세요.")
+            self._send_video_command(key, "savePreset", [free, name], ptz)
+        else:
+            raise DashboardError("지원되지 않는 조작이거나 저장 가능한 위치가 없습니다.")
+        return {"ok": True}
+
+    @staticmethod
+    def _valid_camera_offer(sdp):
+        # T1 answers with sendonly video and sendrecv audio. The player attaches no local track.
+        if not isinstance(sdp, str) or not sdp.startswith("v=0"):
+            return False
+        sections = re.split(r"(?m)^m=", sdp)[1:]
+        if [section.split(" ", 1)[0] for section in sections] not in (["video"], ["video", "audio"]):
+            return False
+        for section in sections:
+            directions = [line for line in section.splitlines()
+                          if line in ("a=sendonly", "a=recvonly", "a=sendrecv", "a=inactive")]
+            if directions != ["a=recvonly"] and not (section.startswith("audio ") and directions == ["a=sendrecv"]):
+                return False
+        return True
+
+    @staticmethod
+    def _detect_local_private_ipv4() -> str:
+        ip = lan_server_ip()
+        if ip:
+            try:
+                addr = ipaddress.ip_address(ip)
+                if isinstance(addr, ipaddress.IPv4Address) and addr.is_private and not addr.is_loopback and not addr.is_link_local:
+                    return str(addr)
+            except ValueError:
+                pass
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("10.255.255.255", 1))
+                ip = s.getsockname()[0]
+                addr = ipaddress.ip_address(ip)
+                if isinstance(addr, ipaddress.IPv4Address) and addr.is_private and not addr.is_loopback and not addr.is_link_local:
+                    return str(addr)
+        except OSError:
+            pass
+        return ""
+
+    @staticmethod
+    def _augment_offer_lan_candidates(sdp: str, host_ip: str) -> str:
+        if not sdp or not host_ip:
+            return sdp
+        try:
+            addr = ipaddress.ip_address(str(host_ip).strip())
+            if not (isinstance(addr, ipaddress.IPv4Address) and addr.is_private and not addr.is_loopback and not addr.is_link_local):
+                return sdp
+            ip_str = str(addr)
+        except ValueError:
+            return sdp
+        sep = "\r\n" if "\r\n" in sdp else "\n"
+        lines = sdp.split(sep)
+        existing = set()
+        for line in lines:
+            m = re.match(r"^a=candidate:\S+\s+\d+\s+(udp|tcp)\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+host\b", line, re.IGNORECASE)
+            if m:
+                existing.add((m.group(1).lower(), m.group(2).lower(), m.group(3)))
+        out = []
+        changed = False
+        mdns_re = re.compile(r"^(a=candidate:\S+\s+\d+\s+(udp|tcp)\s+\d+\s+)([0-9a-f-]+\.local)(\s+(\d+)\s+typ\s+host\b.*)$", re.IGNORECASE)
+        for line in lines:
+            out.append(line)
+            m = mdns_re.match(line)
+            if m:
+                proto, port = m.group(2).lower(), m.group(5)
+                key = (proto, ip_str, port)
+                if key not in existing:
+                    existing.add(key)
+                    out.append(f"{m.group(1)}{ip_str}{m.group(4)}")
+                    changed = True
+        return sep.join(out) if changed else sdp
+
+    def camera_live(self, data, owner, client_ip=""):
+        action = data.get("action")
+        key = data.get("deviceId")
+        device = next((d for d in (self.inventory or {}).get("devices", []) if did(d) == key), None)
+        if self.shared_only or not device or self.demo or "webrtc" not in self._extract_capabilities(device):
+            raise DashboardError("본인 계정에 연결된 WebRTC 카메라를 선택하세요.")
+        if action == "offer":
+            sdp = data.get("sdp")
+            if not self._valid_camera_offer(sdp):
+                raise DashboardError("영상 수신 요청을 확인하세요.")
+            host_ip = str(client_ip or "").strip() or (self._detect_local_private_ipv4() if owner == "local" else "")
+            sdp = self._augment_offer_lan_candidates(sdp, host_ip)
+            token = secrets.token_hex(16)
+            with self.lock:
+                now = time.monotonic()
+                for old, value in list(self.live_connections.items()):
+                    if value[2] < now:
+                        self.live_connections.pop(old)
+                if len(self.live_connections) >= 8:
+                    raise DashboardError("재생 중인 영상을 먼저 종료하세요.")
+                self.live_connections[token] = (owner, key, now + 3600)
+            try:
+                self._send_video_command(key, "sdpOffer", [token, sdp])
+            except DashboardError:
+                with self.lock:
+                    self.live_connections.pop(token, None)
+                raise
+            return {"id": token}
+        token = str(data.get("id") or "")
+        with self.lock:
+            entry = self.live_connections.get(token)
+            if not entry or entry[:2] != (owner, key) or entry[2] < time.monotonic():
+                raise DashboardError("영상 세션이 만료되었습니다. 다시 재생하세요.")
+            if action == "end":
+                self.live_connections.pop(token)
+        if action == "end":
+            self._send_video_command(key, "end", [token])
+            return {"ok": True}
+        if action != "status":
+            if action not in ("controls", "left", "right", "up", "down", "home", "tracking", "preset", "savePreset"):
+                raise DashboardError("잘못된 영상 요청입니다.")
+            return self._camera_controls(key, action, data, self._extract_capabilities(device))
+        try:
+            state = self._run_json(["devices:status", key, "-j"], 10)["components"]["main"]["webrtc"]
+            if not isinstance(state, dict):
+                raise TypeError()
+        except (KeyError, TypeError):
+            return {"retryMs": 2200, "reason": "카메라 WebRTC 상태 누락"}
+        except DashboardError as exc:
+            # CLI exceptions may include private SDP and ICE details. Only return fixed messages.
+            error = str(exc).lower()
+            if re.search(r"\b(401|403)\b|unauthorized|forbidden", error):
+                raise DashboardError("카메라 조회 권한 또는 SmartThings 로그인을 확인하세요.") from None
+            if "429" in error or "too many requests" in error or "rate limit" in error:
+                delay = re.search(r"retry in\s+(\d+)\s*(?:millis|ms)", error)
+                return {"retryMs": max(5000, int(delay[1])+800) if delay else 6000,
+                        "reason": "SmartThings 조회 제한(429)"}
+            if "시간이 초과" in error or "timeout" in error:
+                return {"retryMs": 2000, "reason": "카메라 상태 조회 시간 초과"}
+            return {"retryMs": 2500, "reason": "SmartThings 상태 조회 실패"}
+        result = {}
+        for field in ("sdpAnswer", "deviceIce"):
+            item = state.get(field)
+            value = item.get("value") if isinstance(item, dict) else None
+            if isinstance(value, dict) and value.get("id") == token:
+                if field == "sdpAnswer":
+                    result["sdp"] = value.get("sdp")
+                else:
+                    result["ice"] = value.get("ice") or {k: value.get(k) for k in ("candidate", "sdpMid", "sdpMLineIndex")}
+        return result
+
+    def _init_clip_db(self, db: sqlite3.Connection) -> None:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS clips (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id TEXT NOT NULL,
+                camera_label TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                event_time TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                duration_sec REAL NOT NULL,
+                file_size INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT 'auto'
+            )"""
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS idx_clips_dev_time ON clips(device_id, event_time)")
+
+    def _safe_clip_filename(self, event_dt: datetime, camera_label: str, event_type: str) -> str:
+        tag = {"person": "입실", "personDisappear": "퇴실", "manual": "수동"}.get(event_type, "감지")
+        safe_cam = re.sub(r'[\\/:*?"<>|\s]+', "_", str(camera_label or "camera")).strip("_")[:40] or "camera"
+        return f"{event_dt:%H%M%S}_{safe_cam}_{tag}.webm"
+
+    def save_camera_clip(
+        self,
+        device_id: str,
+        camera_label: str,
+        event_type: str,
+        event_time_s: str,
+        payload: bytes,
+        duration_sec: float = CAMERA_CLIP_DEFAULT_DURATION,
+        source: str = "auto",
+    ) -> dict[str, Any]:
+        if not payload or len(payload) > CAMERA_CLIP_MAX_BYTES:
+            raise DashboardError("저장할 영상 크기가 올바르지 않습니다.")
+        now = datetime.now(KST)
+        ev_dt = parse_dt(event_time_s) or now
+        ev_str = ev_dt.strftime("%Y-%m-%d %H:%M:%S")
+        day_dir = self.camera_clip_dir / ev_dt.strftime("%Y-%m-%d")
+        fname = self._safe_clip_filename(ev_dt, camera_label, event_type)
+        target = day_dir / fname
+        suffix = 1
+        with self.clip_db_lock:
+            day_dir.mkdir(parents=True, exist_ok=True)
+            while target.exists():
+                stem = Path(fname).stem
+                target = day_dir / f"{stem}_{suffix}.webm"
+                suffix += 1
+            target.write_bytes(payload)
+            rel_path = target.relative_to(self.camera_clip_dir).as_posix()
+            rec_str = now.strftime("%Y-%m-%d %H:%M:%S")
+            dur = max(1.0, min(float(duration_sec or CAMERA_CLIP_DEFAULT_DURATION), 60.0))
+            with closing(sqlite3.connect(self.camera_clip_db)) as db:
+                self._init_clip_db(db)
+                cur = db.execute(
+                    """INSERT INTO clips(device_id, camera_label, event_type, event_time, recorded_at, rel_path, duration_sec, file_size, source)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (device_id, str(camera_label or ""), str(event_type or "manual"), ev_str, rec_str, rel_path, dur, len(payload), source),
+                )
+                db.commit()
+                clip_id = int(cur.lastrowid)
+        return {
+            "id": clip_id,
+            "deviceId": device_id,
+            "cameraLabel": camera_label,
+            "eventType": event_type,
+            "eventTime": ev_str,
+            "recordedAt": rec_str,
+            "relPath": rel_path,
+            "durationSec": round(dur, 1),
+            "fileSize": len(payload),
+            "source": source,
+        }
+
+    def get_camera_clip_file(self, clip_id: int) -> tuple[Path, dict[str, Any]]:
+        if not self.camera_clip_db.is_file():
+            raise DashboardError("저장된 카메라 영상이 없습니다.")
+        with self.clip_db_lock, closing(sqlite3.connect(self.camera_clip_db)) as db:
+            db.row_factory = sqlite3.Row
+            self._init_clip_db(db)
+            row = db.execute("SELECT * FROM clips WHERE id = ?", (int(clip_id),)).fetchone()
+        if not row:
+            raise DashboardError("해당 카메라 영상을 찾지 못했습니다.")
+        base = self.camera_clip_dir.resolve()
+        path = (base / str(row["rel_path"])).resolve()
+        try:
+            path.relative_to(base)
+        except ValueError:
+            raise DashboardError("잘못된 영상 경로입니다.") from None
+        if not path.is_file():
+            raise DashboardError("영상 파일이 삭제되었거나 존재하지 않습니다.")
+        return path, dict(row)
+
+    def list_camera_clips(self, device_id: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        if not self.camera_clip_db.is_file():
+            return []
+        lim = max(1, min(int(limit or 100), 500))
+        with self.clip_db_lock, closing(sqlite3.connect(self.camera_clip_db)) as db:
+            db.row_factory = sqlite3.Row
+            self._init_clip_db(db)
+            if device_id:
+                rows = db.execute(
+                    "SELECT * FROM clips WHERE device_id = ? ORDER BY event_time DESC, id DESC LIMIT ?",
+                    (device_id, lim),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM clips ORDER BY event_time DESC, id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "deviceId": r["device_id"],
+                "cameraLabel": r["camera_label"],
+                "eventType": r["event_type"],
+                "eventTime": r["event_time"],
+                "recordedAt": r["recorded_at"],
+                "relPath": r["rel_path"],
+                "durationSec": round(float(r["duration_sec"]), 1),
+                "fileSize": int(r["file_size"]),
+                "source": r["source"],
+            }
+            for r in rows
+        ]
+
+    def prune_old_camera_clips(self, retention_days: int) -> int:
+        if retention_days <= 0 or not self.camera_clip_db.is_file():
+            return 0
+        cutoff = (datetime.now(KST) - timedelta(days=int(retention_days))).strftime("%Y-%m-%d %H:%M:%S")
+        removed = 0
+        base = self.camera_clip_dir.resolve()
+        with self.clip_db_lock, closing(sqlite3.connect(self.camera_clip_db)) as db:
+            db.row_factory = sqlite3.Row
+            self._init_clip_db(db)
+            old_rows = db.execute("SELECT id, rel_path FROM clips WHERE event_time < ?", (cutoff,)).fetchall()
+            for r in old_rows:
+                try:
+                    fp = (base / str(r["rel_path"])).resolve()
+                    fp.relative_to(base)
+                    if fp.is_file():
+                        fp.unlink()
+                except Exception:
+                    pass
+                db.execute("DELETE FROM clips WHERE id = ?", (int(r["id"]),))
+                removed += 1
+            if removed:
+                db.commit()
+        return removed
+
+    def _has_clip_for_event(self, device_id: str, event_time_s: str) -> bool:
+        if not self.camera_clip_db.is_file():
+            return False
+        with self.clip_db_lock, closing(sqlite3.connect(self.camera_clip_db)) as db:
+            self._init_clip_db(db)
+            row = db.execute(
+                "SELECT 1 FROM clips WHERE device_id = ? AND event_time = ? LIMIT 1",
+                (device_id, event_time_s),
+            ).fetchone()
+            return row is not None
+
+    def _attach_camera_clips(self, rows: list[dict[str, Any]]) -> None:
+        if not rows or not self.camera_clip_db.is_file():
+            return
+        cam_ids = sorted({str(r.get("cameraId") or "") for r in rows if r.get("cameraId")})
+        if not cam_ids:
+            return
+        times = [parse_dt(r.get("time")) for r in rows]
+        valid_times = [t for t in times if t is not None]
+        if not valid_times:
+            return
+        min_s = (min(valid_times) - timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+        max_s = (max(valid_times) + timedelta(seconds=60)).strftime("%Y-%m-%d %H:%M:%S")
+        placeholders = ",".join("?" for _ in cam_ids)
+        with self.clip_db_lock, closing(sqlite3.connect(self.camera_clip_db)) as db:
+            db.row_factory = sqlite3.Row
+            self._init_clip_db(db)
+            clips = [
+                dict(r) for r in db.execute(
+                    f"SELECT id, device_id, event_type, event_time, duration_sec, source FROM clips "
+                    f"WHERE device_id IN ({placeholders}) AND event_time BETWEEN ? AND ?",
+                    (*cam_ids, min_s, max_s),
+                ).fetchall()
+            ]
+        if not clips:
+            return
+        exact: dict[tuple[str, str], dict[str, Any]] = {}
+        by_dev: dict[str, list[tuple[datetime, dict[str, Any]]]] = defaultdict(list)
+        for c in clips:
+            exact[(c["device_id"], c["event_time"])] = c
+            cdt = parse_dt(c["event_time"])
+            if cdt is not None:
+                by_dev[c["device_id"]].append((cdt, c))
+        for r, rdt in zip(rows, times):
+            cid = str(r.get("cameraId") or "")
+            if not cid:
+                continue
+            matched = exact.get((cid, str(r.get("time") or "")))
+            if matched is None and rdt is not None and cid in by_dev:
+                best = None
+                best_diff = 46.0
+                for cdt, c in by_dev[cid]:
+                    diff = abs((cdt - rdt).total_seconds())
+                    if diff < best_diff:
+                        best_diff = diff
+                        best = c
+                matched = best
+            if matched:
+                r["clipId"] = int(matched["id"])
+                r["clipDuration"] = round(float(matched["duration_sec"]), 1)
+                r["clipSource"] = str(matched["source"])
+
+    @staticmethod
+    def _find_headless_browser() -> str:
+        candidates = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ]
+        for path in candidates:
+            if os.path.isfile(path):
+                return path
+        return shutil.which("msedge") or shutil.which("chrome") or ""
+
+    def _record_webrtc_clip(
+        self,
+        device_id: str,
+        camera_label: str,
+        event_type: str,
+        event_time_s: str,
+        duration_sec: int = CAMERA_CLIP_DEFAULT_DURATION,
+    ) -> dict[str, Any] | None:
+        browser = self._find_headless_browser()
+        if not browser:
+            return None
+        if not self.clip_record_lock.acquire(blocking=False):
+            return None
+        token = secrets.token_hex(16)
+        done = threading.Event()
+        entry = {
+            "deviceId": device_id,
+            "cameraLabel": camera_label,
+            "eventType": event_type,
+            "eventTime": event_time_s,
+            "durationSec": max(3, min(int(duration_sec or CAMERA_CLIP_DEFAULT_DURATION), 30)),
+            "expires": time.monotonic() + 45.0,
+            "done": done,
+            "result": None,
+            "error": "",
+        }
+        with self.lock:
+            self.clip_recorder_tokens[token] = entry
+        prefix = "" if self.account == 1 else f"/accounts/{self.account}"
+        url = f"http://127.0.0.1:{SERVER_PORT}{prefix}/camera-recorder?token={token}"
+        proc = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="ps_clip_rec_") as tmp:
+                proc = subprocess.Popen(
+                    [
+                        browser,
+                        "--headless=new",
+                        "--disable-gpu",
+                        "--autoplay-policy=no-user-gesture-required",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        f"--user-data-dir={tmp}",
+                        url,
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                done.wait(timeout=entry["durationSec"] + 25)
+                return entry.get("result")
+        except Exception as exc:
+            log_error("camera clip record", exc)
+            return None
+        finally:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            with self.lock:
+                self.clip_recorder_tokens.pop(token, None)
+            self.clip_record_lock.release()
+
+    def _auto_record_targets(self) -> tuple[list[dict[str, Any]], int]:
+        with self.lock:
+            inventory = self.inventory
+        if self.demo or not inventory:
+            return [], 90
+        cfg_all = self.load_camera_map()
+        rooms = cfg_all.get("rooms", {})
+        target_ids: set[str] = set()
+        retention_days = 90
+        for room_cfg in rooms.values():
+            if not isinstance(room_cfg, dict):
+                continue
+            if room_cfg.get("autoRecordClips", True) is False:
+                continue
+            cid = str(room_cfg.get("cameraDeviceId") or "")
+            if cid:
+                target_ids.add(cid)
+            for aux_id in room_cfg.get("auxCameraIds") or []:
+                if isinstance(aux_id, str) and aux_id:
+                    target_ids.add(aux_id)
+            try:
+                retention_days = int(room_cfg.get("clipRetentionDays", retention_days))
+            except Exception:
+                pass
+        if not target_ids:
+            return [], retention_days
+        cams = [
+            d for d in inventory.get("devices", [])
+            if did(d) in target_ids and "webrtc" in self._extract_capabilities(d)
+        ]
+        return cams, retention_days
+
+    def start_camera_clip_watcher(self) -> None:
+        if self.demo or self.shared_only:
+            return
+        with self.lock:
+            if self.clip_watcher_started:
+                return
+            self.clip_watcher_started = True
+
+        def watch() -> None:
+            last_prune = 0.0
+            backoff_until = 0.0
+            while not self.raw_archive_scheduler_stop.is_set():
+                if self.raw_archive_scheduler_stop.wait(20):
+                    break
+                now_mono = time.monotonic()
+                if now_mono < backoff_until or now_mono < self.history_retry_at:
+                    continue
+                cams, retention_days = self._auto_record_targets()
+                if not cams:
+                    continue
+                if now_mono - last_prune >= 3600:
+                    last_prune = now_mono
+                    try:
+                        self.prune_old_camera_clips(retention_days)
+                    except Exception as exc:
+                        log_error("prune camera clips", exc)
+                for cam in cams:
+                    if self.raw_archive_scheduler_stop.is_set():
+                        break
+                    cam_id = did(cam)
+                    with self.lock:
+                        live_busy = any(v[1] == cam_id and v[2] > time.monotonic() for v in self.live_connections.values())
+                    if live_busy:
+                        continue
+                    try:
+                        status = self._run_json(["devices:status", cam_id, "-j"], 10)
+                    except DashboardError as exc:
+                        if "429" in str(exc) or "rate limit" in str(exc).lower():
+                            backoff_until = time.monotonic() + 60
+                            break
+                        continue
+                    except Exception:
+                        continue
+                    ev = (((status or {}).get("components") or {}).get("main") or {}).get("cameraEvent") or {}
+                    ev_obj = ev.get("event") if isinstance(ev, dict) else None
+                    if not isinstance(ev_obj, dict):
+                        continue
+                    ev_val = str(ev_obj.get("value") or "")
+                    ev_ts = parse_dt(ev_obj.get("timestamp"))
+                    if ev_val not in ("person", "personDisappear") or ev_ts is None:
+                        continue
+                    age = (datetime.now(KST) - ev_ts).total_seconds()
+                    if not (-5 <= age <= 120):
+                        continue
+                    ev_str = ev_ts.strftime("%Y-%m-%d %H:%M:%S")
+                    ev_key = (cam_id, ev_str)
+                    if ev_key in self.clip_attempted_events or self._has_clip_for_event(cam_id, ev_str):
+                        self.clip_attempted_events.add(ev_key)
+                        continue
+                    self.clip_attempted_events.add(ev_key)
+                    if len(self.clip_attempted_events) > 1000:
+                        self.clip_attempted_events.clear()
+                    self._record_webrtc_clip(cam_id, label(cam), ev_val, ev_str, CAMERA_CLIP_DEFAULT_DURATION)
+
+        threading.Thread(target=watch, name=f"camera-clip-watcher-{self.account}", daemon=True).start()
+
     def get_camera_config(self, location_id: str, room_id: str) -> dict[str, Any]:
         if not self.inventory:
             raise DashboardError("먼저 SmartThings에 연결하세요.")
@@ -5019,6 +5639,9 @@ class State:
                 "label": label(d),
                 "room": str(d.get("roomName") or (room_name if same_room else "Room 미지정")),
                 "sameRoom": same_room,
+                "isCamera": self._is_camera_device(d, []),
+                "live": "webrtc" in self._extract_capabilities(d),
+                "t1": d.get("deviceModel") == "ThingsOne T1 Camera",
                 "type": str(d.get("type") or ""),
             })
         device_rows.sort(key=lambda x: (not x["sameRoom"], x["room"].casefold(), x["label"].casefold()))
@@ -5031,6 +5654,10 @@ class State:
             "devices": device_rows,
             "config": {
                 "cameraDeviceId": str(saved.get("cameraDeviceId") or ""),
+                "auxCameraIds": saved.get("auxCameraIds", []),
+                "cameraRule": saved.get("cameraRule", "primary"),
+                "autoRecordClips": bool(saved.get("autoRecordClips", True)),
+                "clipRetentionDays": int(saved.get("clipRetentionDays", 90)),
                 "eventMode": str(saved.get("eventMode") or "auto"),
                 "minGapMinutes": max(30, min(int(saved.get("minGapMinutes") or 120), 720)),
                 "searchMarginMinutes": max(60, min(int(saved.get("searchMarginMinutes") or 360), 720)),
@@ -5060,6 +5687,15 @@ class State:
         if room_id in ("", "__ALL__"):
             raise DashboardError("카메라 연동은 개별 Room을 선택한 상태에서 설정하세요.")
         devices, _, _ = self._select_devices(location_id, room_id)
+        rule = data.get("cameraRule", "primary")
+        if not isinstance(rule, str) or rule not in CAMERA_RULES:
+            raise DashboardError("교차 검증 방식을 선택하세요.")
+        aux = data.get("auxCameraIds", [])
+        allowed = {did(d) for d in self._camera_candidates(location_id, devices) if self._is_camera_device(d, [])}
+        if (not isinstance(aux, list) or any(not isinstance(key, str) or key not in allowed for key in aux)
+                or len(set(aux)) != len(aux) or camera_id in aux
+                or (aux and (camera_id not in allowed or mode not in ("auto", "person")))):
+            raise DashboardError("복수 연동은 서로 다른 카메라와 자동 또는 Person 감지 기준을 선택하세요.")
         if camera_id and self._room_reference_camera(location_id, devices, camera_id) is None:
             raise DashboardError("현재 장소(Location)에서 연동할 수 있는 장치인지 확인하세요.")
 
@@ -5079,6 +5715,10 @@ class State:
                     "locationId": location_id,
                     "roomId": room_id,
                     "cameraDeviceId": camera_id,
+                    "auxCameraIds": aux,
+                    "cameraRule": rule,
+                    "autoRecordClips": bool(data.get("autoRecordClips", True)),
+                    "clipRetentionDays": int(data.get("clipRetentionDays", 90)) if str(data.get("clipRetentionDays", 90)).isdigit() and int(data.get("clipRetentionDays", 90)) in (0, 30, 90, 365) else 90,
                     "eventMode": mode,
                     "minGapMinutes": min_gap,
                     "searchMarginMinutes": margin,
@@ -5185,6 +5825,69 @@ class State:
                             del cache[next(iter(cache))]
         return events + [event for event in older if (dt := evt_time(event)) is not None and dt < oldest]
 
+    @staticmethod
+    def _combine_camera_rows(groups, rule="primary"):
+        # Prefer the primary for the whole period. Without its history, use OR on auxiliaries.
+        if rule == "primary":
+            groups = groups[:1] if groups[0] else groups[1:]
+            rule = "any"
+        # Process simultaneous changes as one observation.
+
+        updates = defaultdict(dict)
+        for index, rows in enumerate(groups):
+            for row in rows:
+                batch = updates[row["dt"]]
+                if index not in batch or row["positive"]:
+                    batch[index] = row
+        states = {}
+        combined = []
+        for dt, batch in sorted(updates.items()):
+            states.update({key: row["positive"] for key, row in batch.items()})
+            present = all(states.values()) if rule == "all" else any(states.values())
+            # For OR a single detection suffices, for AND a single release suffices.
+            if len(states) < len(groups):
+                if (rule == "all" and present) or (rule == "any" and not present):
+                    continue
+            if combined and combined[-1]["positive"] == present:
+                continue
+            combined.append(next(row for row in batch.values() if row["positive"] == present))
+        return combined
+
+    def _linked_camera_records(self, config, location_id, devices, data, start, end, limit, *, inspect=False):
+        groups, records, names = [], [], []
+        keys = [config["cameraDeviceId"], *config["auxCameraIds"]]
+        rule = config.get("cameraRule", "primary")
+        if not inspect and not self.demo and end >= datetime.now(KST) - timedelta(minutes=15):
+            selected = [d for d in self._camera_candidates(location_id, devices) if did(d) in keys]
+            health = self.get_device_health_batch(selected)
+        else:
+            health = None
+        for key in keys:
+            if rule == "primary" and not inspect and groups and groups[0]:
+                break
+            device = self._room_reference_camera(location_id, devices, key)
+            if not device:
+                raise DashboardError("연동 카메라를 찾지 못했습니다. 카메라 설정을 확인하세요.")
+            name = label(device)
+            if health is not None and health.get(key, {}).get("state") != "ONLINE":
+                raise DashboardError(f"{name} 온라인 상태 미확인 · 복수 카메라 판정 보류")
+            names.append(name)
+            events = self._reference_camera_history(device, data, start, end, limit)
+            events = self._camera_analysis_events(device, events, start, limit)
+            _, rows = self._camera_activity_events(events, "person")
+            if not rows and not inspect and not (rule == "primary" and key == keys[0]):
+                raise DashboardError(f"{name} 사람 감지 이력이 없어 복수 카메라 판정을 보류합니다.")
+            for row in rows:
+                row["cameraLabel"] = name
+                row["cameraId"] = key
+            records.extend(rows)
+            groups.append(rows)
+        records.sort(key=lambda row: row["dt"])
+        rule_label = CAMERA_RULES[rule]
+        if rule == "primary" and not groups[0]:
+            rule_label += " · 보조 기록 사용"
+        return self._combine_camera_rows(groups, rule), records, " + ".join(names) + f" ({rule_label})"
+
     def _camera_person_crosscheck(
         self,
         location_id: str,
@@ -5219,21 +5922,27 @@ class State:
                 "[카메라 연동 설정]에서 다시 연동하거나 연동 해제하세요."
             )
 
-        events = self._reference_camera_history(camera, data, report_start, report_end, limit)
-        camera_events = self._camera_analysis_events(camera, events, report_start, limit)
-        if not camera_events:
-            raise DashboardError(
-                f"연동 카메라 {label(camera)}의 조회기간 History가 없습니다. "
-                "리포트 조회 후 다시 분석하세요."
-            )
+        camera_label = label(camera)
+        if config.get("auxCameraIds"):
+            rows, camera_events, camera_label = self._linked_camera_records(
+                config, location_id, devices, data, report_start, report_end, limit)
+            transitions = [(row["dt"], row["positive"]) for row in rows]
+        else:
+            events = self._reference_camera_history(camera, data, report_start, report_end, limit)
+            camera_events = self._camera_analysis_events(camera, events, report_start, limit)
+            if not camera_events:
+                raise DashboardError(
+                    f"연동 카메라 {label(camera)}의 조회기간 History가 없습니다. "
+                    "리포트 조회 후 다시 분석하세요."
+                )
 
-        transitions: list[tuple[datetime, bool]] = []
-        for e in camera_events:
-            state = self._camera_event_class(e, strict_person=True)
-            if state is not None:
-                dt = evt_time(e)
-                if dt is not None:
-                    transitions.append((dt, state[1]))
+            transitions: list[tuple[datetime, bool]] = []
+            for e in camera_events:
+                state = self._camera_event_class(e, strict_person=True)
+                if state is not None:
+                    dt = evt_time(e)
+                    if dt is not None:
+                        transitions.append((dt, state[1]))
         if not transitions:
             raise DashboardError(f"연동 카메라 {label(camera)}의 조회기간에 person/personDisappear 기록이 없습니다.")
 
@@ -5281,7 +5990,7 @@ class State:
         return {
             "enabled": True,
             "cameraId": camera_id,
-            "cameraLabel": label(camera),
+            "cameraLabel": camera_label,
             **verification,
             "personTimes": person_times,
             "entryTimes": entry_times,
@@ -5436,6 +6145,7 @@ class State:
         report_end_s: str,
         limit: int,
         *,
+        inspect: bool = False,
         history: dict[str, list[dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         if not self.inventory:
@@ -5470,28 +6180,34 @@ class State:
             location_id, room_id, devices, report_start_s, report_end_s, report_start, report_end, limit
         )
 
-        events = self._reference_camera_history(camera, data, report_start, report_end, limit)
-        camera_events = self._camera_analysis_events(camera, events, report_start, limit)
-        family, camera_rows = self._camera_activity_events(
-            camera_events,
-            self._camera_record_mode(camera, camera_events, saved),
-        )
-        camera_all_rows = []
-        for e in camera_events:
-            cls = self._camera_event_class(e)
-            if not cls:
-                continue
-            row_family, positive = cls
-            dt = evt_time(e)
-            if dt is None:
-                continue
-            camera_all_rows.append({
-                "dt": dt,
-                "positive": bool(positive),
-                "event": e,
-                "family": row_family,
-            })
-        camera_all_rows.sort(key=lambda x: x["dt"])
+        camera_label = label(camera)
+        if saved.get("auxCameraIds"):
+            family = "person"
+            camera_rows, camera_all_rows, camera_label = self._linked_camera_records(
+                saved, location_id, devices, data, report_start, report_end, limit, inspect=inspect)
+        else:
+            events = self._reference_camera_history(camera, data, report_start, report_end, limit)
+            camera_events = self._camera_analysis_events(camera, events, report_start, limit)
+            family, camera_rows = self._camera_activity_events(
+                camera_events,
+                self._camera_record_mode(camera, camera_events, saved),
+            )
+            camera_all_rows = []
+            for e in camera_events:
+                cls = self._camera_event_class(e)
+                if not cls:
+                    continue
+                row_family, positive = cls
+                dt = evt_time(e)
+                if dt is None:
+                    continue
+                camera_all_rows.append({
+                    "dt": dt,
+                    "positive": bool(positive),
+                    "event": e,
+                    "family": row_family,
+                })
+            camera_all_rows.sort(key=lambda x: x["dt"])
         return {
             "locationId": location_id,
             "locationName": location_name,
@@ -5504,7 +6220,7 @@ class State:
             "data": data,
             "camera": camera,
             "cameraId": camera_id,
-            "cameraLabel": label(camera),
+            "cameraLabel": camera_label,
             "family": family,
             "cameraRows": camera_rows,
             "cameraAllRows": camera_all_rows,
@@ -5520,11 +6236,11 @@ class State:
         limit: int,
     ) -> dict[str, Any]:
         ctx = self._camera_cached_context(
-            location_id, room_id, report_start_s, report_end_s, limit
+            location_id, room_id, report_start_s, report_end_s, limit, inspect=True
         )
         family_label = {"person": "Person/Human", "presence": "Presence/Occupancy", "motion": "Motion"}.get(ctx["family"], ctx["family"])
         mode = str(ctx.get("config", {}).get("eventMode") or "auto").lower()
-        source_rows = ctx.get("cameraAllRows", []) if mode == "auto" else ctx["cameraRows"]
+        source_rows = ctx.get("cameraAllRows", []) if mode == "auto" or ctx["config"].get("auxCameraIds") else ctx["cameraRows"]
 
         rows = []
         for x in reversed(source_rows[-500:]):
@@ -5548,10 +6264,13 @@ class State:
                 "positive": bool(x["positive"]),
                 "family": x["family"],
                 "role": role,
+                "camera": x.get("cameraLabel", ctx["cameraLabel"]),
+                "cameraId": x.get("cameraId", ctx["cameraId"]),
                 "capability": str(e.get("capability") or e.get("capabilityId") or ""),
                 "attribute": str(e.get("attribute") or e.get("attributeName") or ""),
                 "value": value_text,
             })
+        self._attach_camera_clips(rows)
         return {
             "roomName": ctx["roomName"],
             "cameraDeviceId": ctx["cameraId"],
@@ -5644,6 +6363,8 @@ class State:
         caps = payload["capabilities"]
         devices = payload["devices"]
         idle = payload["idle"]
+        camera_label = ((idle.get("camera") or {}).get("label")
+                        or (idle.get("cameraVerification") or {}).get("cameraLabel"))
         extra_section = self._render_report_extra_section()
 
         def pct_class(v: Any) -> str:
@@ -5925,6 +6646,7 @@ class State:
     {esc(idle.get('scope') or '무인시간')} {esc(idle.get('idleStart'))} ~ {esc(idle.get('idleEnd'))} · OFFLINE 제외
     &nbsp;|&nbsp; 적용 {esc(idle.get('windowCount'))}구간 · 총 무인시간 {esc(dur(idle.get('idleSeconds')))}{pending_note}
     {f" · 카메라 판정 보류 {esc(idle['unresolvedCount'])}일" if idle.get("unresolvedCount") else ""}<br>
+    {("연동 카메라 · " + esc(camera_label) + "<br>") if camera_label else ""}
     {esc(idle.get('rule'))}{missed_note}
   </div>
   <div class="cards">
@@ -6112,11 +6834,61 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 .extra-image-actions{display:flex;justify-content:flex-end;margin-top:7px}
 .extra-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--line);background:#fafbfc}
 .extra-help{font-size:11px;color:var(--sub);line-height:1.5;margin:8px 0}
-.camera-panel{width:min(960px,96vw)}
+.camera-panel{width:min(1000px,96vw);max-height:94vh;overflow:auto}
 .camera-config-grid{display:grid;grid-template-columns:2fr 1.2fr 1fr;gap:10px;align-items:end}
 .camera-tolerance-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:10px}
 .camera-history-scroll{max-height:520px;overflow:auto;border:1px solid var(--line);border-radius:9px}
 .camera-history-scroll table{margin:0}
+#cameraHistoryModal{position:fixed;inset:0;z-index:95;display:none;pointer-events:none}
+#cameraHistoryModal .cam-window{position:absolute;pointer-events:auto;max-height:calc(100dvh - 16px);display:flex;flex-direction:column;overflow:hidden;border:1px solid #cdd5e1;box-shadow:0 14px 46px #10182830}
+#cameraHistoryModal .cam-window[hidden]{display:none}
+#cameraRecordsWindow{width:min(960px,calc(100vw - min(32vw,460px) - 36px))}
+#cameraLiveWindow{width:min(32vw,460px)}
+.cam-window .extra-head{padding:10px 14px;cursor:move;touch-action:none;user-select:none;background:#f8fafc;gap:6px}
+.cam-window .extra-head h2{font-size:15px;flex:1}
+.cam-window .extra-head h2:before{content:"⠿";color:#98a2b3;margin-right:8px}
+.cam-window .extra-head button{padding:6px 9px;min-height:28px;font-size:12px}
+.cam-window .extra-body{overflow:auto;padding:12px}
+.cam-window .camera-history-scroll{max-height:60vh}
+.cam-window .camera-history-scroll td{white-space:nowrap}
+.cam-toolbar,.cam-pad-row,.cam-tracking{display:flex;align-items:center;gap:8px}
+.cam-toolbar select{min-width:0;flex:1;width:0}
+.cam-toolbar button{white-space:nowrap}
+.cam-screen{background:#212226;border-radius:16px;aspect-ratio:16/9;margin-top:10px;overflow:hidden;display:grid;place-items:center}
+.cam-screen>*{grid-area:1/1}
+#liveVideo{width:100%;height:100%;object-fit:contain;min-height:0}
+#livePlaceholder{color:#bbc2cd;font-size:13px}
+#liveState,#camCommandState{display:block;font-size:12px;line-height:1.5;color:#475467;overflow-wrap:anywhere;margin:6px 0}
+.cam-pad-row{gap:14px;justify-content:space-between}
+.cam-pad{display:grid;grid-template:repeat(3,1fr)/repeat(3,1fr);width:40%;aspect-ratio:1;background:#f1f3f6;border-radius:50%;overflow:hidden}
+.cam-pad button{background:transparent;color:#576071;min-width:0;min-height:0;padding:0;font-size:17px;border-radius:50%}
+.cam-pad button:hover:enabled{background:#dbe8ff;color:#154ecd}
+.cam-pad span{background:#868e9b;border-radius:50%;pointer-events:none}
+.cam-preset{display:grid;gap:8px;flex:1;min-width:0}
+.cam-preset button{border-radius:24px;border:1px solid #d0d5dd;background:#fff;color:#344054}
+.cam-preset button:first-child{background:#eaecf0}
+.cam-preset select{max-width:100%;width:100%}
+.cam-tracking{justify-content:space-between;border-top:1px solid var(--line);padding:12px 3px 2px;margin-top:12px;font-weight:700}
+#camTracking{appearance:none;width:44px;height:24px;border-radius:15px;background:#c8cfda;cursor:pointer;padding:3px;border:0}
+#camTracking:checked{background:#3478f6}
+#camTracking:before{content:"";display:block;width:18px;height:18px;background:white;border-radius:50%}
+#camTracking:checked:before{transform:translateX(20px)}
+#camControls{border:0;margin:0;min-width:0;padding:8px;background:#fafbfd;border-radius:16px}
+#camControls:disabled{opacity:.62}
+#liveNetwork{margin:9px 0;font-size:12px;color:#475467;line-height:1.6}
+#liveNetwork summary{cursor:pointer;font-weight:700;color:#264381}
+#liveDiagnostic{margin-top:6px;padding:8px;background:#f1f5fa;border-radius:8px;overflow-wrap:anywhere}
+#liveNetworkOptions{border:0;margin:0;padding:0;min-width:0}
+#liveNetworkOptions label{display:grid;grid-template-columns:94px 1fr;align-items:center;margin:6px 0}
+#liveNetworkOptions input,#liveNetworkOptions select{width:100%;min-width:0}
+@media(max-width:980px){
+  #cameraRecordsWindow,#cameraLiveWindow{width:calc(100vw - 16px)}
+  #cameraHistoryModal .cam-window{max-height:calc(50dvh - 13px)}
+  #cameraHistoryModal.solo .cam-window{max-height:calc(100dvh - 16px)}
+  .cam-pad{max-width:155px}.cam-screen{max-height:38vh;margin-inline:auto}
+}
+#cameraRules label{display:flex;align-items:center;gap:6px;margin:6px 0;cursor:pointer}
+#cameraRules input{width:auto;height:auto;accent-color:#2563eb}
 .camera-positive{font-weight:800;color:#175cd3}
 .camera-negative{color:#667085}
 .camera-source{font-size:10px;color:#667085;margin-top:2px}
@@ -6465,7 +7237,7 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
       </div>
       <div class="idle-actions">
         <button id="idleAnalyzeBtn" type="button" class="primary" onclick="analyzeIdle()" disabled>오탐 분석</button>
-        <button type="button" class="ghost" onclick="openCameraHistory()">카메라 기록 확인</button>
+        <button type="button" class="ghost" onclick="openCameraHistory()">카메라 기록 확인 · LIVE</button>
         <button type="button" class="ghost" onclick="openCameraConfig()">카메라 연동 설정</button>
       </div>
     </div>
@@ -6795,6 +7567,32 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
         </div>
         <div class="field" style="min-width:0"><label>최소 무활동 (분)</label><input id="cameraMinGap" type="number" min="30" max="720" step="30" value="120"></div>
       </div>
+      <fieldset style="margin:12px 0;border:1px solid var(--line);border-radius:10px">
+        <legend>보조 카메라 · 복수 선택</legend>
+        <div id="cameraAux" style="display:flex;gap:12px;flex-wrap:wrap"></div>
+        <div class="extra-help">자동 또는 Person 기준으로 같은 공간을 비추는 카메라를 선택하세요.</div>
+      </fieldset>
+      <fieldset id="cameraRules" style="margin:12px 0;border:1px solid var(--line);border-radius:10px">
+        <legend>교차 검증 방식</legend>
+        <label><input type="radio" name="cameraRule" value="any"> 하나라도 사람 감지 시 재실</label>
+        <label><input type="radio" name="cameraRule" value="primary" checked> 기준 카메라 우선 (기본)</label>
+        <label><input type="radio" name="cameraRule" value="all"> 전체 카메라 일치 시 재실</label>
+        <div class="extra-help" id="cameraRuleHint" aria-live="polite"></div>
+      </fieldset>
+      <fieldset style="margin:12px 0;border:1px solid var(--line);border-radius:10px">
+        <legend>10초 이벤트 영상 자동 녹화 (방식 2)</legend>
+        <label style="display:flex;align-items:center;gap:6px;margin-bottom:8px"><input id="cameraAutoRecord" type="checkbox" style="width:auto;height:auto" checked> 사람 입실(person) · 퇴실(personDisappear) 감지 시 10초 자동 녹화</label>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <label for="cameraClipRetention">영상 보관 기간</label>
+          <select id="cameraClipRetention" style="width:auto">
+            <option value="30">30일</option>
+            <option value="90" selected>90일 (기본)</option>
+            <option value="365">365일</option>
+            <option value="0">무제한</option>
+          </select>
+        </div>
+        <div class="extra-help">Raw CSV\카메라 영상\YYYY-MM-DD\ 폴더와 카메라 영상 DB(camera_clips.sqlite3)에 저장되며, 카메라 기록 확인 표에서 바로 재생할 수 있습니다.</div>
+      </fieldset>
       <div class="camera-tolerance-grid">
         <div class="field" style="min-width:0">
           <label for="cameraEntryBefore">카메라 입실 전 허용 오차 (초)</label>
@@ -6831,23 +7629,84 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
   </div>
 </div>
 
-<div id="cameraHistoryModal" class="extra-modal" onclick="if(event.target===this)closeCameraHistory()">
-  <div class="extra-panel camera-panel">
+<div id="cameraHistoryModal">
+  <section id="cameraRecordsWindow" class="extra-panel cam-window" aria-label="카메라 기록">
     <div class="extra-head">
-      <h2>카메라 Event 기록 확인</h2>
-      <button type="button" class="ghost" onclick="closeCameraHistory()">닫기</button>
+      <h2>카메라 기록 확인</h2>
+      <button class="ghost" onclick="showCameraWindow('cameraLiveWindow')">라이브 뷰</button>
+      <button class="ghost" onclick="arrangeCameras(true)">위치 초기화</button>
+      <button class="ghost" onclick="hideCameraWindow('cameraRecordsWindow')">닫기</button>
     </div>
     <div class="extra-body">
       <div id="cameraHistoryMeta" class="extra-help">조회 중...</div>
+      <div id="clipPlayerBox" hidden style="margin:8px 0;padding:10px;border:1px solid var(--line);border-radius:10px;background:#0f172a;color:#f8fafc">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+          <span id="clipPlayerTitle" style="font-size:13px;font-weight:600"></span>
+          <div style="display:flex;gap:6px">
+            <a id="clipPlayerDownload" class="ghost" style="color:#f8fafc;border-color:#475569;text-decoration:none;padding:4px 8px;border-radius:6px;font-size:12px" download>다운로드</a>
+            <button type="button" class="ghost" style="color:#f8fafc;border-color:#475569;padding:4px 8px;font-size:12px" onclick="closeClipPlayer()">닫기</button>
+          </div>
+        </div>
+        <video id="clipPlayerVideo" controls autoplay playsinline style="width:100%;max-height:280px;border-radius:8px;background:#000"></video>
+      </div>
       <div class="camera-history-scroll">
         <table>
-          <thead><tr><th>Time</th><th>판정 Event</th><th>Capability</th><th>Attribute</th><th>Value</th><th>시간 적용</th></tr></thead>
-          <tbody id="cameraHistoryRows"><tr><td colspan="6" style="text-align:center">데이터 없음</td></tr></tbody>
+          <thead><tr><th>Time</th><th>카메라</th><th>판정 Event</th><th>Capability</th><th>Attribute</th><th>Value</th><th>영상</th><th>시간 적용</th></tr></thead>
+          <tbody id="cameraHistoryRows"><tr><td colspan="8" style="text-align:center">데이터 없음</td></tr></tbody>
         </table>
       </div>
       <div class="extra-help">퇴실 또는 입실 적용을 누르면 무인시간 오탐 분석의 직접 입력에 반영합니다.</div>
     </div>
-  </div>
+  </section>
+  <section id="cameraLiveWindow" class="extra-panel cam-window" aria-label="라이브 뷰">
+    <div class="extra-head">
+      <h2>라이브 뷰</h2>
+      <button class="ghost" onclick="showCameraWindow('cameraRecordsWindow')">기록 확인</button>
+      <button class="ghost" onclick="hideCameraWindow('cameraLiveWindow')">닫기</button>
+    </div>
+    <div class="extra-body">
+      <div class="cam-toolbar">
+        <select id="liveCamera" aria-label="라이브 카메라" onchange="onLiveCameraChange()"></select>
+        <button id="liveStart" class="primary" onclick="startCameraLive()" disabled>▶ 라이브 보기</button>
+        <button id="liveRecord" class="ghost" onclick="recordLiveClip()" disabled>● 10초 녹화</button>
+        <button id="liveStop" class="ghost" onclick="stopCameraLive()" disabled>중지</button>
+      </div>
+      <div class="cam-screen">
+        <span id="livePlaceholder">라이브 대기 중</span>
+        <video id="liveVideo" hidden muted autoplay playsinline controls></video>
+      </div>
+      <span id="liveState" role="status"></span>
+      <details id="liveNetwork">
+        <summary>연결 진단 및 설정</summary>
+        <div id="liveDiagnostic" aria-live="polite">재생 시 연결 단계가 표시됩니다.</div>
+        <fieldset id="liveNetworkOptions">
+          <label>연결 방식
+            <select id="liveRoute">
+              <option value="direct">직접 연결 · 기본</option>
+              <option id="t1StunOption" value="stun" disabled>T1 외부 STUN 사용</option>
+            </select>
+          </label>
+          <span id="stunNotice" hidden>재생 시 stun.st-av.net으로 네트워크 주소 정보가 전달됩니다. 사내 정책이 허용하는 경우에만 선택하세요.</span>
+        </fieldset>
+      </details>
+      <fieldset id="camControls" disabled>
+        <div class="cam-pad-row">
+          <div class="cam-pad">
+            <i></i><button data-move="up" aria-label="위로">▲</button><i></i>
+            <button data-move="left" aria-label="왼쪽">◀</button><span></span><button data-move="right" aria-label="오른쪽">▶</button>
+            <i></i><button data-move="down" aria-label="아래로">▼</button><i></i>
+          </div>
+          <div class="cam-preset">
+            <button data-move="home">원위치</button>
+            <button id="camAdd" onclick="addCameraPreset()">프리셋 추가</button>
+            <select id="camPresets" hidden aria-label="저장한 위치로 이동"></select>
+          </div>
+        </div>
+        <label class="cam-tracking">사람 추적<input type="checkbox" role="switch" id="camTracking"></label>
+      </fieldset>
+      <span id="camCommandState" role="status"></span>
+    </div>
+  </section>
 </div>
 
 <dialog id="accessDialog" style="width:min(630px,92vw);border:1px solid #cbd5e1;border-radius:14px;padding:22px">
@@ -7182,6 +8041,7 @@ function locationChanged(autoReport=false){
 }
 
 function selectRoom(id,btn,name,autoReport=true){
+  if(selectedRoomId!==id&&$("cameraHistoryModal").style.display==="block")closeCameraHistory();
   selectedRoomId=id;
   void refreshIdleSpecialDayCameraState();
   if(!idleReportIsSelected()){
@@ -7572,7 +8432,7 @@ function timelineIntervals(lane){
   let active=null;
   const close=(end,closed,provisional)=>{
     if(!active||active.start>=end)return;
-    const target=active.state===2?intervals:lane.reference?vacancies:null;
+    const target=active.state===2?intervals:(lane.reference||lane.auxiliary)?vacancies:null;
     target?.push({start:active.start,end,closed,provisional:active.provisional||provisional});
   };
   for(const [at,state] of [...points].sort((a,b)=>a[0]-b[0])){
@@ -7586,6 +8446,49 @@ function timelineIntervals(lane){
   close(openEnd,false,false);
   lane.vacancies=vacancies;
   return lane.intervals=intervals;
+}
+
+function timelineComparisonCamera(lanes){
+  const main=lanes.find(l=>l.reference);
+  if(!main)return null;
+  timelineIntervals(main);
+  if(!main.auxCount)return main;
+  const rule=main.cameraRule||"primary";
+  if(rule==="primary"&&(main.intervals.length||main.vacancies.length))return main;
+  const others=lanes.filter(l=>l.auxiliary);
+  if(others.length!==main.auxCount)return null;
+  const cameras=rule==="primary"?others:[main,...others];
+  for(const lane of cameras){
+    timelineIntervals(lane);
+    if(!lane.intervals.length&&!lane.vacancies.length)return null;
+  }
+  const checkedUntil=Math.min(...cameras.map(l=>l.checkedUntil));
+  if(rule==="all"){
+    const vacancies=[];
+    for(const v of cameras.flatMap(l=>l.vacancies).sort((a,b)=>a.start-b.start)){
+      const last=vacancies[vacancies.length-1];
+      if(!last||v.start>last.end)vacancies.push({...v});
+      else{
+        last.end=Math.max(last.end,v.end);
+        last.provisional=last.provisional||v.provisional;
+      }
+    }
+    return {vacancies,checkedUntil};
+  }
+  let vacancies=cameras[0].vacancies;
+  for(const lane of cameras.slice(1)){
+    const overlap=[];
+    let i=0,j=0;
+    while(i<vacancies.length&&j<lane.vacancies.length){
+      const a=vacancies[i],b=lane.vacancies[j];
+      const start=Math.max(a.start,b.start),end=Math.min(a.end,b.end);
+      if(start<end)overlap.push({start,end,provisional:a.provisional||b.provisional});
+      if(a.end<=b.end)i++;
+      if(b.end<=a.end)j++;
+    }
+    vacancies=overlap;
+  }
+  return {vacancies,checkedUntil};
 }
 
 function timelineDelayRanges(lane,camera){
@@ -7647,7 +8550,7 @@ function timelineDetail(lane,interval,at){
     if(marked.provisional&&!interval.provisional)information.push("실시간 상태 기준 · 이력 확인 전");
   }
   const reference=timelineGeometry.lanes.find(item=>item.reference);
-  if(reference&&lane.source==="presenceSensor"&&interval.closed){
+  if(reference&&!reference.auxCount&&lane.source==="presenceSensor"&&interval.closed){
     const camera=reference.intervals;
     let i=firstChartItemAt(camera,interval.start,"end");
     while(i<camera.length&&camera[i].end<=interval.start)i++;
@@ -7697,11 +8600,10 @@ function drawPresenceTimeline(){
   }
   const canvas=$("timelineCanvas"),width=canvas.clientWidth;
   if(!width)return;
-  const camera=timeline.lanes.find(lane=>lane.reference);
-  if(camera)timelineIntervals(camera);
+  const camera=timelineComparisonCamera(timeline.lanes);
   const hint=$("timelineDelayHint");
   hint.hidden=Boolean(camera?.vacancies.length);
-  const hintText=camera?"기준 카메라 퇴실 기록이 있어야 비교할 수 있습니다.":"기준 카메라를 연동하면 비교할 수 있습니다.";
+  const hintText=timeline.lanes.some(l=>l.reference)?"선택한 검증 방식으로 확인된 무인 구간이 없습니다.":"기준 카메라를 연동하면 비교할 수 있습니다.";
   if(hint.textContent!==hintText)hint.textContent=hintText;
   const lanes=selected.map(lane=>{
     const intervals=timelineIntervals(lane);
@@ -7793,7 +8695,7 @@ function drawPresenceTimeline(){
     ctx.fillStyle="#111827";
     ctx.fillText(lane.label,8,y+15,left-16);
     ctx.fillStyle=lane.health==="OFFLINE"?"#b42318":"#475569";
-    const source=lane.reference?"기준 카메라":lane.source==="cameraEvent"?"카메라":lane.source==="motionSensor"?"움직임":"재실 센서";
+    const source=lane.reference?"기준 카메라":lane.auxiliary?"보조 카메라":lane.source==="cameraEvent"?"카메라":lane.source==="motionSensor"?"움직임":"재실 센서";
     const detail=lane.otherRoom?` · ${lane.room||"Room 미지정"}`:"";
     ctx.fillText(source+detail+(lane.health==="OFFLINE"?" · OFFLINE":""),8,y+29,left-16);
   });
@@ -8569,12 +9471,36 @@ async function openCameraConfig(){
     sel.innerHTML='<option value="">카메라 선택</option>'+(r.devices||[]).map(d=>`<option value="${esc(d.deviceId)}">${esc([d.label,d.room,d.type].filter(Boolean).join(" · "))}</option>`).join('');
     const currentId=r.config?.cameraDeviceId||'';
     sel.value=currentId;
+    const rules=$("cameraRules");
+    const descriptions={
+      primary:"기준 카메라에 사람 감지·해제 기록이 전혀 없으면 보조 카메라 중 한 대라도 감지할 때 재실로 판단합니다.",
+      any:"한 대라도 감지하면 재실, 모두 해제되면 무인 후보로 판단합니다.",
+      all:"모두 동시에 감지하는 동안만 재실입니다. 한 대라도 해제하면 무인 후보로 판단합니다."
+    };
+    const choices=Array.from(rules.querySelectorAll("input"));
+    (choices.find(el=>el.value===r.config?.cameraRule)||choices.find(el=>el.value==="primary")).checked=true;
+    rules.onchange=()=>{$("cameraRuleHint").textContent=descriptions[rules.querySelector("input:checked").value];};
+    rules.onchange();
+    const aux=$('cameraAux');
+    aux.innerHTML=(r.devices||[]).filter(d=>d.isCamera).map(d=>
+      `<label style="display:flex;align-items:center;gap:5px"><input style="width:auto" type="checkbox" value="${esc(d.deviceId)}" ${r.config?.auxCameraIds?.includes(d.deviceId)?'checked':''}>${esc(d.label)} · ${esc(d.room)}</label>`).join('')||'사용 가능한 카메라 없음';
+    sel.onchange=()=>{
+      for(const input of aux.querySelectorAll('input')){
+        input.disabled=!sel.value||sel.value===input.value;
+        if(input.disabled)input.checked=false;
+      }
+    };
+    sel.onchange();
     const currentDevice=(r.devices||[]).find(d=>d.deviceId===currentId);
     $('cameraCurrentLink').textContent=currentId
       ? `현재 연동: ${currentDevice?[currentDevice.label,currentDevice.room].filter(Boolean).join(" · "):currentId}`
       : '현재 연동: 없음';
+    const helpers=(r.devices||[]).filter(d=>r.config?.auxCameraIds?.includes(d.deviceId));
+    if(helpers.length)$('cameraCurrentLink').textContent+=" · 보조 "+helpers.map(d=>d.label).join(", ");
     $('cameraUnlinkBtn').disabled=!currentId;
     $('cameraEventMode').value=r.config?.eventMode||'auto';
+    if($('cameraAutoRecord'))$('cameraAutoRecord').checked=r.config?.autoRecordClips!==false;
+    if($('cameraClipRetention'))$('cameraClipRetention').value=String(r.config?.clipRetentionDays??90);
     $('cameraMinGap').value=String(r.config?.minGapMinutes||120);
     for(const [field,id] of Object.entries(cameraToleranceInputs)){
       const input=$(id);
@@ -8640,6 +9566,10 @@ async function saveCameraConfig(){
     const r=await postJSON('/api/camera-config',{
       locationId:x.location,roomId:x.room,
       cameraDeviceId:selectedCamera,
+      cameraRule:$('cameraRules').querySelector('input:checked').value,
+      auxCameraIds:Array.from($('cameraAux').querySelectorAll('input:checked'),el=>el.value),
+      autoRecordClips:$('cameraAutoRecord')?$('cameraAutoRecord').checked:true,
+      clipRetentionDays:$('cameraClipRetention')?Number($('cameraClipRetention').value):90,
       eventMode:$('cameraEventMode').value||'auto',
       minGapMinutes:Number($('cameraMinGap').value||120),
       ...tolerances,
@@ -8654,7 +9584,7 @@ async function saveCameraConfig(){
     closeCameraConfig();
     clearIdleResults();
     const name=(r.devices||[]).find(d=>d.deviceId===r.config?.cameraDeviceId)?.label||'';
-    msg(`카메라 연동 저장 완료 · ${name||r.config?.cameraDeviceId||'-'}`,"info");
+    msg(`카메라 연동 저장 완료 · ${name||r.config?.cameraDeviceId||'-'} · 보조 ${r.config?.auxCameraIds?.length||0}대`,"info");
   }catch(e){msg("카메라 연동 저장 실패: "+e.message,"err");}
   finally{btn.disabled=false;}
 }
@@ -8668,27 +9598,395 @@ function applyCameraTime(targetId,timeText){
   msg(`${targetId==='idleLastExit'?'마지막 실제 퇴실':'최초 실제 입실'}에 ${timeText} 적용`,"info");
 }
 
-async function openCameraHistory(){
-  if(!idleReportIsSelected()){msg("선택한 Room의 리포트를 먼저 조회하세요.","warn");return;}
-  const x=currentCameraParams();
+let currentLive=null,cameraModalSeq=0;
+const cameraPanels=[$("cameraRecordsWindow"),$("cameraLiveWindow")];
+function cameraPositionKey(panel){
+  return "cameraPosition."+panel.id+(innerWidth<=980?".narrow":".wide");
+}
+function placeCamera(panel,x,y){
+  const left=Math.min(Math.max(8,x),Math.max(8,innerWidth-panel.offsetWidth-8));
+  const top=Math.min(Math.max(8,y),Math.max(8,innerHeight-panel.offsetHeight-8));
+  panel.style.left=left+"px";panel.style.top=top+"px";
+}
+function arrangeCameras(reset=false){
+  const root=$("cameraHistoryModal");
+  if(!root.style.display||root.style.display==="none")return;
+  const solo=cameraPanels.some(p=>p.hidden);
+  root.classList.toggle("solo",solo);
+  for(const panel of cameraPanels){
+    const key=cameraPositionKey(panel);
+    let position;
+    try{
+      if(reset)localStorage.removeItem(key);
+      else position=JSON.parse(localStorage.getItem(key));
+    }catch{}
+    if(panel.hidden)continue;
+    const right=panel.id==="cameraLiveWindow",small=innerWidth<=980;
+    const x=right&&!small?innerWidth-panel.offsetWidth-12:small?8:12;
+    const y=small?(!right&&!solo?innerHeight/2+4:8):Math.min(78,innerHeight*.1);
+    if(!Number.isFinite(position?.x)||!Number.isFinite(position?.y))position={x,y};
+    placeCamera(panel,position.x,position.y);
+  }
+}
+function raiseCamera(panel){
+  for(const p of cameraPanels)p.style.zIndex=p===panel?"2":"1";
+}
+function showCameraWindow(id){
+  $(id).hidden=false;arrangeCameras();raiseCamera($(id));
+}
+function hideCameraWindow(id){
+  $(id).hidden=true;
+  if(id==="cameraLiveWindow"){stopCameraLive();}
+  if(cameraPanels.every(p=>p.hidden))closeCameraHistory();
+  else arrangeCameras();
+}
+for(const panel of cameraPanels){
+  const head=panel.querySelector(".extra-head");
+  let drag=null;
+  panel.addEventListener("pointerdown",()=>raiseCamera(panel));
+  head.onpointerdown=e=>{
+    if(e.button!==0||e.target.closest("button")||drag)return;
+    const rect=panel.getBoundingClientRect();
+    drag={id:e.pointerId,x:e.clientX-rect.left,y:e.clientY-rect.top};
+    head.setPointerCapture(e.pointerId);e.preventDefault();
+  };
+  head.onpointermove=e=>{
+    if(drag?.id===e.pointerId)placeCamera(panel,e.clientX-drag.x,e.clientY-drag.y);
+  };
+  head.onlostpointercapture=e=>{
+    if(drag?.id!==e.pointerId)return;
+    drag=null;
+    try{localStorage.setItem(cameraPositionKey(panel),JSON.stringify({x:panel.offsetLeft,y:panel.offsetTop}));}catch{}
+  };
+  new ResizeObserver(()=>{
+    if(panel.offsetWidth)placeCamera(panel,panel.offsetLeft,panel.offsetTop);
+  }).observe(panel);
+}
+window.addEventListener("resize",()=>arrangeCameras());
+function applyControls(state){
+  for(const btn of $("camControls").querySelectorAll("[data-move]"))btn.disabled=!state.motor;
+  $("camAdd").disabled=!state.canAdd;
+  $("camTracking").disabled=state.tracking==null;
+  $("camTracking").checked=state.tracking===true;
+  const presets=$("camPresets");
+  presets.replaceChildren(new Option("저장한 위치로 이동",""));
+  for(const p of state.presets)presets.add(new Option(p.label,String(p.id)));
+  presets.hidden=!state.presets.length;
+}
+async function cameraCommand(action,extra={}){
+  const live=currentLive;
+  if(!live?.id||live.busy)return;
+  live.busy=true;
+  const field=$("camControls"),msg=$("camCommandState");
+  field.disabled=true;
+  msg.textContent=action==="controls"?"제어 상태 확인 중…":"명령 전송 중…";
   try{
+    const send=op=>videoRequest({action:op,deviceId:live.deviceId,id:live.id,...extra});
+    const result=await send(action);
+    if(currentLive!==live)return;
+    if(action==="controls")applyControls(result);
+    if(["tracking","savePreset"].includes(action)){
+      await new Promise(resolve=>setTimeout(resolve,900));
+      if(currentLive!==live)return;
+      const state=await send("controls");
+      if(currentLive!==live)return;
+      applyControls(state);
+    }
+    live.ready=true;
+    msg.textContent=action==="controls"?"":"명령 전송 완료";
+  }catch(e){
+    if(currentLive===live){
+      msg.textContent=e.message;
+      if(action==="tracking")$("camTracking").checked=!extra.enabled;
+    }
+  }finally{
+    live.busy=false;
+    if(currentLive===live)field.disabled=!live.ready;
+  }
+}
+function addCameraPreset(){
+  const label=prompt("현재 카메라 위치에 사용할 이름을 입력하세요 (최대 24자).")?.trim();
+  if(label)cameraCommand("savePreset",{label});
+}
+for(const button of $("camControls").querySelectorAll("[data-move]")){
+  button.onclick=()=>cameraCommand(button.dataset.move);
+}
+$("camPresets").onchange=e=>{
+  if(e.target.value)cameraCommand("preset",{preset:Number(e.target.value)});
+  e.target.value="";
+};
+$("camTracking").onchange=e=>cameraCommand("tracking",{enabled:e.target.checked});
+function videoRequest(data,keepalive=false){
+  return fetch("/api/camera-live",{method:"POST",headers:{"Content-Type":"application/json","X-Presence-Action":"camera-live"},
+    body:JSON.stringify(data),keepalive,cache:"no-store"}).then(async response=>{
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||"영상 요청 실패");
+    return result;
+  });
+}
+function cameraRouteChanged(clearDiag=false){
+  const route=$("liveRoute").value;
+  $("stunNotice").hidden=route!=="stun";
+  if(clearDiag&&!currentLive)$("liveDiagnostic").textContent="재생 시 연결 단계가 표시됩니다.";
+}
+$("liveRoute").onchange=()=>cameraRouteChanged(true);
+function cameraIceOptions(){
+  const base={bundlePolicy:"max-bundle",iceServers:[]};
+  const route=$("liveRoute").value;
+  if(route==="stun"&&!$("t1StunOption").disabled)base.iceServers=[{urls:"stun:stun.st-av.net"}];
+  return base;
+}
+function cameraDiagnostic(live){
+  if(currentLive!==live)return;
+  const pc=live.pc;
+  const types=[...live.types].join(", ")||"없음";
+  const errors=[...live.iceErrors].join(", ");
+  $("liveDiagnostic").textContent=[
+    "카메라 응답 "+(pc.remoteDescription?"수신":live.id?"대기":"준비"),
+    "내 연결 후보 "+types,"카메라 후보 "+live.remoteCount+"개",
+    "ICE "+pc.iceConnectionState,(errors?"ICE 오류 "+errors:""),
+    live.readyFrame?"영상 재생 중":"영상 대기"
+  ].filter(Boolean).join(" · ");
+}
+function onLiveCameraChange(){
+  const wasActive=!!currentLive;
+  stopCameraLive();
+  if(wasActive&&$("liveCamera").value)startCameraLive();
+}
+function stopCameraLive(message=""){
+  const live=currentLive;
+  if(live)cameraDiagnostic(live);
+  currentLive=null;
+  $("liveNetworkOptions").disabled=false;
+  $("t1StunOption").disabled=$("liveCamera").selectedOptions[0]?.dataset.t1!=="1";
+  if($("t1StunOption").disabled&&$("liveRoute").value==="stun")$("liveRoute").value="direct";
+  cameraRouteChanged();
+  if(live){
+    clearTimeout(live.timeout);
+    clearTimeout(live.disconnectTimer);
+    live.pc.close();
+    if(live.id)videoRequest({action:"end",deviceId:live.deviceId,id:live.id},true).catch(()=>{});
+  }
+  const video=$("liveVideo");
+  video.srcObject=null;video.hidden=true;
+  $("livePlaceholder").hidden=false;
+  $("camControls").disabled=true;
+  applyControls({presets:[]});
+  $("camCommandState").textContent="라이브 연결 후 카메라를 조작할 수 있습니다.";
+  $("liveStop").disabled=true;
+  if($("liveRecord")){$("liveRecord").disabled=true;$("liveRecord").textContent="● 10초 녹화";}
+  $("liveStart").disabled=!$("liveCamera").value;
+  $("liveState").textContent=message;
+}
+window.addEventListener("pagehide",()=>{stopCameraLive();});
+async function startCameraLive(){
+  stopCameraLive();
+  const deviceId=$("liveCamera").value;
+  if(!deviceId)return;
+  if(!window.RTCPeerConnection){stopCameraLive("이 브라우저는 WebRTC를 지원하지 않습니다.");return;}
+  let pc;
+  try{pc=new RTCPeerConnection(cameraIceOptions());}
+  catch(e){$("liveNetwork").open=true;stopCameraLive(e.message);return;}
+  const live=currentLive={deviceId,pc,types:new Set(),iceErrors:new Set(),remoteCount:0};
+  $("liveNetworkOptions").disabled=true;
+  pc.onicecandidate=e=>{
+    if(e.candidate)live.types.add(e.candidate.type||"unknown");
+    cameraDiagnostic(live);
+  };
+  pc.onicecandidateerror=e=>{live.iceErrors.add(e.errorCode);cameraDiagnostic(live);};
+  pc.oniceconnectionstatechange=()=>cameraDiagnostic(live);
+  cameraDiagnostic(live);
+  $("liveStart").disabled=true;$("liveStop").disabled=false;
+  $("liveState").textContent="카메라 연결 중…";
+  live.timeout=setTimeout(()=>{
+    if(currentLive===live)stopCameraLive(live.lastError||
+      (pc.remoteDescription?"카메라 응답 수신 후 미디어 연결 시간 초과":"카메라 응답 대기 시간 초과"));
+  },45000);
+  const video=$("liveVideo");
+  pc.ontrack=e=>{
+    if(currentLive!==live||e.track.kind!=="video")return;
+    video.srcObject=new MediaStream([e.track]);video.hidden=false;video.play().catch(()=>{});
+    video.onplaying=()=>{
+      if(currentLive!==live)return;
+      clearTimeout(live.timeout);
+      live.readyFrame=true;
+      cameraDiagnostic(live);
+      $("liveState").textContent="● LIVE · 영상 수신 중";
+      $("livePlaceholder").hidden=true;
+      if($("liveRecord")&&window.MediaRecorder)$("liveRecord").disabled=false;
+      if(!live.ready)cameraCommand("controls");
+    };
+    e.track.onended=()=>{if(currentLive===live)stopCameraLive("카메라 송출 종료");};
+  };
+  pc.onconnectionstatechange=()=>{
+    if(currentLive!==live)return;
+    clearTimeout(live.disconnectTimer);
+    const fail=()=>{
+      if(currentLive!==live)return;
+      $("liveNetwork").open=true;
+      stopCameraLive(live.readyFrame?"영상 연결이 끊겼습니다.":"영상 경로 연결 실패 · 연결 진단을 확인하세요.");
+    };
+    if(pc.connectionState==="failed")fail();
+    else if(pc.connectionState==="disconnected")live.disconnectTimer=setTimeout(fail,5000);
+  };
+  try{
+    pc.addTransceiver("video",{direction:"recvonly"});
+    // Match the T1 answer without requesting microphone access or attaching a local track.
+    pc.addTransceiver("audio",{direction:"sendrecv"});
+    await pc.setLocalDescription(await pc.createOffer());
+    if(pc.iceGatheringState!=="complete")await new Promise(resolve=>{
+      pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==="complete")resolve();};
+      setTimeout(resolve,4000);
+    });
+    if(currentLive!==live)return;
+    const {id}=await videoRequest({action:"offer",deviceId,sdp:pc.localDescription.sdp});
+    if(currentLive!==live){videoRequest({action:"end",deviceId,id},true).catch(()=>{});return;}
+    live.id=id;
+    cameraDiagnostic(live);
+    const seen=new Set();
+    let waitMs=1500;
+    while(currentLive===live&&pc.connectionState!=="connected"){
+      await new Promise(resolve=>setTimeout(resolve,waitMs));
+      if(currentLive!==live||pc.connectionState==="connected")break;
+      let result;
+      try{
+        result=await videoRequest({action:"status",deviceId,id});
+      }catch(e){
+        if(currentLive!==live||pc.connectionState==="connected")break;
+        if(!(e instanceof TypeError||e instanceof SyntaxError))throw e;
+        result={retryMs:2500,reason:"서버 응답 지연"};
+      }
+      if(currentLive!==live||pc.connectionState==="connected")break;
+      if(result.retryMs){
+        waitMs=Math.min(result.retryMs,45000);
+        live.lastError=result.reason;
+        $("liveState").textContent=result.reason+" · "+Math.ceil(waitMs/1000)+"초 후 재시도";
+        continue;
+      }
+      waitMs=2000;
+      live.lastError="";
+      const {sdp,ice}=result;
+      if(sdp&&!pc.remoteDescription){
+        live.remoteCount=(sdp.match(/^a=candidate:/gm)||[]).length;
+        await pc.setRemoteDescription({type:"answer",sdp});
+        cameraDiagnostic(live);
+        if(currentLive!==live||pc.connectionState==="connected")break;
+        $("liveState").textContent="카메라 응답 확인 · 영상 연결 중…";
+      }
+      if(pc.remoteDescription&&ice?.candidate&&!seen.has(ice.candidate)){
+        seen.add(ice.candidate);await pc.addIceCandidate(ice);
+      }
+      // T1 includes its ICE candidates in the answer. No CLI polling is needed after that.
+      if(pc.remoteDescription?.sdp.includes("a=candidate:"))break;
+    }
+  }catch(e){if(currentLive===live)stopCameraLive("연결 실패 · "+e.message);}
+}
+
+function openClipPlayer(clipId,label,timeText){
+  const url="/api/camera-clips?id="+encodeURIComponent(clipId);
+  $("clipPlayerTitle").textContent=[label,timeText].filter(Boolean).join(" · ");
+  $("clipPlayerDownload").href=url;
+  $("clipPlayerBox").hidden=false;
+  const v=$("clipPlayerVideo");
+  v.src=url;
+  v.play().catch(()=>{});
+}
+function closeClipPlayer(){
+  const v=$("clipPlayerVideo");
+  if(v){v.pause();v.removeAttribute("src");v.load();}
+  if($("clipPlayerBox"))$("clipPlayerBox").hidden=true;
+}
+async function recordLiveClip(){
+  const live=currentLive,video=$("liveVideo"),btn=$("liveRecord");
+  if(!live||!live.readyFrame||!video?.srcObject||!window.MediaRecorder)return;
+  if(live.recording)return;
+  live.recording=true;
+  btn.disabled=true;
+  const chunks=[];
+  let mr;
+  try{
+    const opts=MediaRecorder.isTypeSupported("video/webm;codecs=vp8")?{mimeType:"video/webm;codecs=vp8"}:{};
+    mr=new MediaRecorder(video.srcObject,opts);
+  }catch(e){
+    live.recording=false;btn.disabled=false;
+    $("liveState").textContent="녹화 시작 실패 · "+e.message;
+    return;
+  }
+  mr.ondataavailable=e=>{if(e.data&&e.data.size>0)chunks.push(e.data);};
+  let left=10;
+  btn.textContent="● 녹화 "+left+"초";
+  const tick=setInterval(()=>{left--;if(left>0)btn.textContent="● 녹화 "+left+"초";},1000);
+  const done=new Promise(resolve=>{mr.onstop=resolve;});
+  const startAt=new Date();
+  mr.start(1000);
+  setTimeout(()=>{try{if(mr.state!=="inactive")mr.stop();}catch(_){}},10000);
+  await done;
+  clearInterval(tick);
+  const blob=new Blob(chunks,{type:mr.mimeType||"video/webm"});
+  btn.textContent="저장 중…";
+  try{
+    const pad=n=>String(n).padStart(2,"0");
+    const ts=`${startAt.getFullYear()}-${pad(startAt.getMonth()+1)}-${pad(startAt.getDate())} ${pad(startAt.getHours())}:${pad(startAt.getMinutes())}:${pad(startAt.getSeconds())}`;
+    const camName=($("liveCamera").selectedOptions[0]?.textContent||"").split(" · ")[0];
+    const resp=await fetch("/api/camera-clips?"+new URLSearchParams({deviceId:live.deviceId,label:camName,eventType:"manual",eventTime:ts,duration:"10"}),{
+      method:"POST",
+      headers:{"Content-Type":"video/webm","X-Presence-Action":"camera-clip"},
+      body:blob
+    });
+    const res=await resp.json();
+    if(!resp.ok)throw new Error(res.error||"영상 저장 실패");
+    $("liveState").textContent="● LIVE · 10초 영상 저장 완료 ("+res.relPath+")";
+  }catch(e){
+    $("liveState").textContent="영상 저장 실패 · "+e.message;
+  }finally{
+    if(currentLive===live){live.recording=false;btn.disabled=false;}
+    btn.textContent="● 10초 녹화";
+  }
+}
+async function openCameraHistory(){
+  const x=currentCameraParams(),seq=++cameraModalSeq;
+  closeClipPlayer();
+  stopCameraLive();
+  $("liveCamera").innerHTML="";
+  $("liveStart").disabled=true;
+  $("cameraHistoryModal").style.display="block";
+  for(const panel of cameraPanels)panel.hidden=false;
+  arrangeCameras();
+  $("cameraHistoryRows").innerHTML="";
+  $("cameraHistoryMeta").textContent="기록 조회 중…";
+  try{
+    const config=await getJSON("/api/camera-config?"+new URLSearchParams({location:x.location,room:x.room}));
+    if(seq!==cameraModalSeq)return;
+    const ids=[config.config.cameraDeviceId,...(config.config.auxCameraIds||[])];
+    const cams=config.devices.filter(d=>d.live&&(d.sameRoom||ids.includes(d.deviceId)));
+    for(const d of cams){
+      const option=new Option([d.label,d.room].join(" · "),d.deviceId);
+      option.dataset.t1=d.t1?"1":"0";
+      $("liveCamera").add(option);
+    }
+    if(cams.some(d=>d.deviceId===ids[0]))$("liveCamera").value=ids[0];
+    stopCameraLive(cams.length?"재생을 누르면 실시간 영상이 열립니다.":"연결 가능한 WebRTC 카메라 없음");
+    if(!idleReportIsSelected()||!ids[0]){
+      $("cameraHistoryMeta").textContent="이벤트 기록은 기준 카메라 연동 및 리포트 조회 후 확인할 수 있습니다.";return;
+    }
     const q=new URLSearchParams({location:x.location,room:x.room,reportStart:x.reportStart,reportEnd:x.reportEnd,limit:x.limit});
     const r=await getJSON('/api/camera-events?'+q);
+    if(seq!==cameraModalSeq)return;
     $('cameraHistoryMeta').textContent=[r.camera,r.cameraRoomName,`${r.familyLabel} 기준`,`${r.count}건`].filter(Boolean).join(" · ");
     $('cameraHistoryRows').innerHTML=(r.rows||[]).map(e=>`<tr>
-      <td>${esc(e.time)}</td>
+      <td>${esc(e.time)}</td><td>${esc(e.camera)}</td>
       <td class="${e.positive?'camera-positive':'camera-negative'}">${e.positive?'감지':'해제'}</td>
       <td>${esc(e.capability)}</td><td>${esc(e.attribute)}</td><td>${esc(e.value)}</td>
+      <td>${e.clipId?`<button type="button" class="ghost" onclick="openClipPlayer(${Number(e.clipId)},'${esc(e.camera)}','${esc(e.time)}')">▶ ${e.clipDuration||10}초</button>`:'-'}</td>
       <td>${e.family==='person'
         ? (e.positive
             ? `<button type="button" class="ghost" onclick="applyCameraTime('idleFirstEntry','${esc(e.time)}')">입실 적용</button>`
             : `<button type="button" class="ghost" onclick="applyCameraTime('idleLastExit','${esc(e.time)}')">퇴실 적용</button>`)
         : (e.family==='motion' ? esc(e.role||'-') : (e.positive?'입실 후보':'퇴실 후보'))}</td>
-    </tr>`).join('')||'<tr><td colspan="6" style="text-align:center">인식 가능한 카메라 Event 없음</td></tr>';
-    $('cameraHistoryModal').style.display='flex';
-  }catch(e){msg("카메라 기록 확인 실패: "+e.message,"err");}
+    </tr>`).join('')||'<tr><td colspan="7" style="text-align:center">인식 가능한 카메라 Event 없음</td></tr>';
+  }catch(e){if(seq===cameraModalSeq)$("cameraHistoryMeta").textContent="기록 확인 실패 · "+e.message;}
 }
-function closeCameraHistory(){$('cameraHistoryModal').style.display='none';}
+function closeCameraHistory(){++cameraModalSeq;closeClipPlayer();stopCameraLive();$('cameraHistoryModal').style.display='none';}
 
 let idleResult=null;
 let idlePrevious=null;
@@ -10067,6 +11365,100 @@ setInterval(status,30000);
 '''
 
 
+RECORDER_PAGE = r"""<!doctype html><html lang="ko"><meta charset="utf-8"><title>Clip Recorder</title><body>
+<video id="v" muted autoplay playsinline></video>
+<script>
+(async()=>{
+  const q=new URLSearchParams(location.search);
+  const token=q.get("token")||"";
+  const prefix=location.pathname.replace(/\/camera-recorder$/,"");
+  const api=p=>prefix+p;
+  const finish=async(blob,err="")=>{
+    try{
+      await fetch(api("/api/camera-clips?token="+encodeURIComponent(token)+(err?"&error="+encodeURIComponent(err):"")),{
+        method:"POST",headers:{"Content-Type":"video/webm"},body:blob||new Blob()
+      });
+    }catch(_){}
+  };
+  const cfg=window.__REC_CFG__;
+  if(!cfg||!token){await finish(null,"invalid");return;}
+  let pc,liveId="";
+  try{
+    pc=new RTCPeerConnection({bundlePolicy:"max-bundle",iceServers:[]});
+    const tracks=[];
+    const stream=new MediaStream();
+    const gotTrack=new Promise(resolve=>{
+      pc.ontrack=e=>{
+        stream.addTrack(e.track);
+        tracks.push(e.track);
+        if(e.track.kind==="video"){
+          const v=document.getElementById("v");
+          v.srcObject=stream;
+          v.play().catch(()=>{});
+          resolve();
+        }
+      };
+    });
+    pc.addTransceiver("video",{direction:"recvonly"});
+    pc.addTransceiver("audio",{direction:"sendrecv"});
+    await pc.setLocalDescription(await pc.createOffer());
+    if(pc.iceGatheringState!=="complete")await new Promise(r=>{
+      pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==="complete")r();};
+      setTimeout(r,3000);
+    });
+    const offerResp=await fetch(api("/api/camera-live?recToken="+encodeURIComponent(token)),{
+      method:"POST",headers:{"Content-Type":"application/json","X-Presence-Action":"camera-live"},
+      body:JSON.stringify({action:"offer",deviceId:cfg.deviceId,sdp:pc.localDescription.sdp})
+    });
+    const offerJson=await offerResp.json();
+    if(!offerResp.ok)throw new Error(offerJson.error||"offer failed");
+    liveId=offerJson.id;
+    for(let i=0;i<15;i++){
+      await new Promise(r=>setTimeout(r,1200));
+      const sr=await fetch(api("/api/camera-live?recToken="+encodeURIComponent(token)),{
+        method:"POST",headers:{"Content-Type":"application/json","X-Presence-Action":"camera-live"},
+        body:JSON.stringify({action:"status",deviceId:cfg.deviceId,id:liveId})
+      });
+      const sj=await sr.json();
+      if(sj.sdp){
+        await pc.setRemoteDescription({type:"answer",sdp:sj.sdp});
+        break;
+      }
+    }
+    if(!pc.remoteDescription)throw new Error("no answer");
+    await Promise.race([gotTrack,new Promise((_,rej)=>setTimeout(()=>rej(new Error("no track")),10000))]);
+    await Promise.race([
+      new Promise(r=>{
+        if(pc.connectionState==="connected")r();
+        else pc.onconnectionstatechange=()=>{if(pc.connectionState==="connected")r();};
+      }),
+      new Promise((_,rej)=>setTimeout(()=>rej(new Error("ice timeout")),12000))
+    ]);
+    await new Promise(r=>setTimeout(r,500));
+    const chunks=[];
+    const opts=MediaRecorder.isTypeSupported("video/webm;codecs=vp8")?{mimeType:"video/webm;codecs=vp8"}:{};
+    const mr=new MediaRecorder(stream,opts);
+    mr.ondataavailable=e=>{if(e.data&&e.data.size>0)chunks.push(e.data);};
+    const stopped=new Promise(r=>{mr.onstop=r;});
+    mr.start(1000);
+    await new Promise(r=>setTimeout(r,(cfg.durationSec||10)*1000));
+    if(mr.state!=="inactive")mr.stop();
+    await stopped;
+    const blob=new Blob(chunks,{type:mr.mimeType||"video/webm"});
+    if(blob.size<1024)throw new Error("empty clip");
+    await finish(blob);
+  }catch(e){
+    await finish(null,String(e&&e.message||e));
+  }finally{
+    try{if(liveId)await fetch(api("/api/camera-live?recToken="+encodeURIComponent(token)),{
+      method:"POST",headers:{"Content-Type":"application/json","X-Presence-Action":"camera-live"},
+      body:JSON.stringify({action:"end",deviceId:cfg.deviceId,id:liveId})
+    });}catch(_){}
+    try{if(pc)pc.close();}catch(_){}
+  }
+})();
+</script></body></html>"""
+
 LOGIN_PAGE = r"""<!doctype html><html lang="ko"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>재실 센서 · 로그인</title>
@@ -10905,7 +12297,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(result)
             if p.path not in {
                 "/", "/api/status", "/api/health", "/api/connect", "/api/logout",
-                "/api/report-extra", "/api/camera-config", "/api/camera-events",
+                "/api/report-extra", "/api/camera-config", "/api/camera-events", "/api/camera-clips", "/camera-recorder",
                 "/api/inventory/current", "/api/report/start", "/api/report/job",
                 "/api/idle-analysis", "/api/idle-overview", "/api/idle-previous-history",
                 "/api/idle-schedule-analysis", "/api/idle-camera-auto-analysis",
@@ -10980,6 +12372,38 @@ class Handler(BaseHTTPRequestHandler):
                     q.get("location", [""])[0],
                     q.get("room", [""])[0],
                 ))
+
+            if p.path == "/camera-recorder":
+                if lan or self.client_address[0] != "127.0.0.1":
+                    return self.send_json({"error": "Forbidden"}, 403)
+                tok = q.get("token", [""])[0]
+                with state.lock:
+                    entry = state.clip_recorder_tokens.get(tok)
+                    valid = bool(entry and entry["expires"] >= time.monotonic())
+                if not valid:
+                    return self.send_json({"error": "Invalid recorder token"}, 403)
+                cfg_js = json.dumps({"deviceId": entry["deviceId"], "durationSec": entry["durationSec"]})
+                page_html = RECORDER_PAGE.replace("<script>", f"<script>window.__REC_CFG__={cfg_js};", 1)
+                return self.send_bytes(200, page_html.encode("utf-8"), "text/html; charset=utf-8")
+
+            if p.path == "/api/camera-clips":
+                if shared:
+                    return self.send_json({"error": "본인 카메라 영상만 볼 수 있습니다."}, 403)
+                cid_s = q.get("id", [""])[0].strip()
+                if cid_s:
+                    if not cid_s.isdigit():
+                        raise DashboardError("잘못된 영상 ID입니다.")
+                    path, meta = state.get_camera_clip_file(int(cid_s))
+                    body = path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/webm")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "private, max-age=300")
+                    self.send_header("Content-Disposition", f'inline; filename="clip_{meta["id"]}.webm"')
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                return self.send_json({"clips": state.list_camera_clips(q.get("deviceId", [""])[0], limit)})
 
             if p.path == "/api/camera-events":
                 return self.send_json(state.camera_events_for_room(
@@ -11226,12 +12650,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-Presence-LAN") == "1":
             if self.path == "/api/user":
                 return self.user_action()
-            if self.path in ("/api/camera-config", "/api/idle-event-review", "/api/report-extra"):
+            path_only = urlparse(self.path).path
+            if path_only in ("/api/camera-live", "/api/camera-clips", "/api/camera-config", "/api/idle-event-review", "/api/report-extra"):
                 devices = getattr(self.server, "device_access", None)
                 if devices is None:
                     return self.send_json({"error": "접근 관리 준비 중입니다."}, 503)
                 _, user, state = self.lan_identity(devices)
-                if user is None or not user["verified"] or state is None or state is STATE or state.inventory is None:
+                if path_only in ("/api/camera-live", "/api/camera-clips"):
+                    if not state or (user is not None and not user["verified"]) or (user is None and state is not STATE):
+                        return self.send_json({"error": "본인 카메라만 볼 수 있습니다."}, 403)
+                elif user is None or not user["verified"] or state is None or state is STATE or state.inventory is None:
                     return self.send_json({"error": "저장은 서버 PC 또는 인증된 본인 계정에서만 가능합니다."}, 403)
                 p = urlparse(self.path)
             else:
@@ -11241,6 +12669,76 @@ class Handler(BaseHTTPRequestHandler):
             if state is None:
                 return self.send_json({"error": "Not Found"}, 404)
         try:
+            if p.path == "/api/camera-clips":
+                lan = self.headers.get("X-Presence-LAN") == "1"
+                q = parse_qs(p.query)
+                rec_tok = q.get("token", [""])[0]
+                if rec_tok and not lan and self.client_address[0] == "127.0.0.1":
+                    with state.lock:
+                        entry = state.clip_recorder_tokens.get(rec_tok)
+                    if not entry or entry["expires"] < time.monotonic():
+                        return self.send_json({"error": "Invalid token"}, 403)
+                    err = q.get("error", [""])[0]
+                    size = int(self.headers.get("Content-Length", "0") or 0)
+                    payload = self.rfile.read(size) if 0 < size <= CAMERA_CLIP_MAX_BYTES else b""
+                    if err or len(payload) < 1024:
+                        entry["error"] = err or "empty"
+                        entry["done"].set()
+                        return self.send_json({"ok": False})
+                    saved = state.save_camera_clip(
+                        entry["deviceId"], entry["cameraLabel"], entry["eventType"],
+                        entry["eventTime"], payload, entry["durationSec"], source="auto",
+                    )
+                    entry["result"] = saved
+                    entry["done"].set()
+                    return self.send_json(saved)
+                if (self.headers.get("X-Presence-Action") != "camera-clip"
+                        or (not lan and (not self.can_manage_devices()
+                            or self.headers.get("Origin") != "http://" + self.headers.get("Host", "")))):
+                    return self.send_json({"error": "영상 저장 권한을 확인하세요."}, 403)
+                size = int(self.headers.get("Content-Length", "0") or 0)
+                if not 1024 <= size <= CAMERA_CLIP_MAX_BYTES:
+                    raise DashboardError("영상 크기를 확인하세요.")
+                payload = self.rfile.read(size)
+                dev_id = q.get("deviceId", [""])[0].strip()
+                if not dev_id:
+                    raise DashboardError("카메라 정보가 누락되었습니다.")
+                saved = state.save_camera_clip(
+                    dev_id,
+                    q.get("label", [""])[0].strip() or "camera",
+                    q.get("eventType", ["manual"])[0].strip() or "manual",
+                    q.get("eventTime", [""])[0].strip(),
+                    payload,
+                    float(q.get("duration", [CAMERA_CLIP_DEFAULT_DURATION])[0] or CAMERA_CLIP_DEFAULT_DURATION),
+                    source="manual",
+                )
+                return self.send_json(saved)
+
+            if p.path == "/api/camera-live":
+                lan = self.headers.get("X-Presence-LAN") == "1"
+                q = parse_qs(p.query)
+                rec_tok = q.get("recToken", [""])[0]
+                rec_valid = False
+                if rec_tok and not lan and self.client_address[0] == "127.0.0.1":
+                    with state.lock:
+                        e = state.clip_recorder_tokens.get(rec_tok)
+                        rec_valid = bool(e and e["expires"] >= time.monotonic())
+                if (self.headers.get("X-Presence-Action") != "camera-live"
+                        or self.headers.get_content_type() != "application/json"
+                        or (not lan and not rec_valid and (not self.can_manage_devices()
+                            or self.headers.get("Origin") != "http://" + self.headers.get("Host", "")))):
+                    return self.send_json({"error": "영상 요청 권한을 확인하세요."}, 403)
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= 65536:
+                        raise ValueError()
+                    data = json.loads(self.rfile.read(size))
+                    if not isinstance(data, dict):
+                        raise ValueError()
+                except ValueError:
+                    raise DashboardError("영상 요청 형식 오류")
+                client_ip = self.headers.get("X-Presence-Client", "") if lan else lan_server_ip()
+                return self.send_json(state.camera_live(data, self.principal_key if lan else "local", client_ip=client_ip))
             if p.path == "/api/device/manage":
                 if (state is not STATE or not self.can_manage_devices()
                         or self.headers.get("Origin") != "http://" + self.headers.get("Host", "")):
@@ -11408,7 +12906,7 @@ def discover_extra_accounts(device_access: DeviceAccess | None = None) -> dict[i
 
 
 def main():
-    global STATE
+    global STATE, SERVER_PORT
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
@@ -11418,6 +12916,7 @@ def main():
 
     STATE = State(a.demo)
     port = a.port
+    SERVER_PORT = port
     try:
         srv = ThreadingHTTPServer((a.host, port), Handler)
     except OSError as e:
