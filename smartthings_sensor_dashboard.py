@@ -39,7 +39,7 @@ from zoneinfo import ZoneInfo
 import holidays
 
 APP_TITLE = "SmartThings 재실 센서 모니터"
-APP_VERSION = "0.1.47"
+APP_VERSION = "0.1.54"
 DEFAULT_LIMIT = 2000
 KST = ZoneInfo("Asia/Seoul")
 LIVE_HISTORY_RETENTION = timedelta(days=7)
@@ -503,18 +503,21 @@ class State:
     def _run_json(self, args: list[str], timeout: int) -> Any:
         return run_json(self.cli, args, timeout, account=self.account)
 
-    def __init__(self, demo: bool = False, account: int = 1):
-        if account not in (1, 2, 3):
-            raise ValueError("Invalid account slot")
-        self.account = account
-        folder = Path("accounts") / str(account)
+    def _configure_storage(self, storage_name: str = "") -> None:
+        clean = storage_name.strip()
+        if (self.account != 1 and clean and ".." not in clean and clean not in (".", "..")
+                and re.fullmatch(r"[가-힣A-Za-z0-9_.-]{2,32}", clean)):
+            self.storage_name = clean
+        else:
+            self.storage_name = str(self.account)
+        folder = Path("accounts") / self.storage_name
 
         def local(path: Path) -> Path:
-            return path if account == 1 else BASE_DIR / folder / path.name
+            return path if self.account == 1 else BASE_DIR / folder / path.name
 
         self.raw_csv_root = RAW_CSV_DIR
         self.raw_csv_dir = RAW_CSV_DIR
-        if account != 1 and RAW_CSV_DIR:
+        if self.account != 1 and RAW_CSV_DIR:
             self.raw_csv_dir = RAW_CSV_DIR / folder
         self.raw_csv_fallback_dir = local(RAW_CSV_FALLBACK_DIR)
         self.resume_cli = local(RESUME_CLI)
@@ -523,6 +526,18 @@ class State:
         self.report_dir = local(REPORT_DIR)
         self.report_extra_file = local(REPORT_EXTRA_FILE)
         self.camera_map_file = local(CAMERA_MAP_FILE)
+
+    def set_storage_name(self, storage_name: str) -> None:
+        if self.account == 1:
+            return
+        with self.lock:
+            self._configure_storage(storage_name)
+
+    def __init__(self, demo: bool = False, account: int = 1, storage_name: str = ""):
+        if type(account) is not int or account < 1:
+            raise ValueError("Invalid account slot")
+        self.account = account
+        self._configure_storage(storage_name)
         self.demo = demo
         self.cli = None if demo else find_cli()
         self.version = "DEMO" if demo else ""
@@ -6841,16 +6856,21 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
   <button class="ghost" onclick="userAdmin('users')">연결 상태 새로고침</button>
   <div id="accessAdmin" hidden>
     <h3>사용자 ID와 CLI 연결</h3>
-    <p>계정 2·3은 한 사람씩 전용으로 사용하세요. 처음 연결한 뒤 해당 계정 화면에서 장소와 장치를 확인하고 승인하세요.</p>
-    <p><select id="userSlot" onchange="userAdmin('users')"><option value="2">계정 2</option><option value="3">계정 3</option></select>
+    <p>추가 계정은 한 사람씩 전용으로 사용하세요. 계정 수 제한 없이 새 계정을 추가할 수 있습니다. 처음 연결한 뒤 해당 계정 화면에서 장소와 장치를 확인하고 승인하세요.</p>
+    <p><select id="userSlot" onchange="userAdmin('users')"><option value="2">계정 2</option><option value="3">계정 3</option><option value="0">+ 새 계정 추가</option></select>
     <input id="userId" placeholder="사용자 ID (2~32자)" maxlength="32">
     <button class="primary" id="createUser" onclick="userAdmin('create')">ID 등록</button></p>
     <div id="userControls" hidden>
       <p id="userState"></p>
       <button class="primary" id="issueUser" onclick="userAdmin('ticket')">로그인 코드 발급</button>
+      <button class="ghost" id="connectUser" onclick="userAdmin('connect')">Samsung 계정 연결</button>
       <button class="ghost" id="confirmUser" onclick="userAdmin('verify')">CLI 계정 확인 및 승인</button>
       <button class="ghost" id="toggleUser"></button>
       <p id="issuedCode" style="color:#1246ac;font-weight:bold;word-break:break-all"></p>
+      <p id="inviteRow" hidden style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <code id="inviteUrl" style="font-size:12px;word-break:break-all;background:#f1f5f9;padding:4px 8px;border-radius:6px"></code>
+        <button class="secondary ghost" id="copyInviteBtn" type="button">초대 링크 복사</button>
+      </p>
       <details><summary>기본 계정에서 공유할 센서</summary>
       <p>선택한 센서의 보관 이력과 CSV를 이 사용자에게 공유합니다. 체크를 해제하고 저장하면 공유가 중단됩니다.</p>
       <div id="shareOptions" style="max-height:220px;overflow:auto;display:grid;gap:6px"></div>
@@ -6871,29 +6891,65 @@ button,.btn{border:0;border-radius:8px;padding:9px 13px;font-weight:700;cursor:p
 <script>
 const $=id=>document.getElementById(id);let inventory=null, selectedRoomId="", rawData=[], rawRequestSeq=0, reportUiSeq=0, autoReportTimer=null;
 async function userAdmin(action){
-  const slot=Number($("userSlot").value);
+  const requestedSlot=Number($("userSlot").value);
   const uid=$("userId").value.trim();
-  if(action==="verify"&&!confirm("계정 "+slot+"의 장소와 센서가 "+uid+" 본인 것인지 확인했나요?"))return;
+  if(action==="verify"&&!confirm("계정 "+requestedSlot+"의 장소와 센서가 "+uid+" 본인 것인지 확인했나요?"))return;
   if(action==="disable"&&!confirm("해당 사용자의 활성 세션을 모두 종료하고 사용을 중지할까요?"))return;
   $("userFeedback").textContent="";
   $("issuedCode").textContent="";
+  $("inviteRow").hidden=true;
+  $("inviteUrl").textContent="";
   try{
     const sensors=[...$("shareOptions").querySelectorAll("input:checked")].map(i=>i.value);
-    const data=await postJSON("/api/device/manage",{action,slot,uid,sensors});
-    if(Number($("userSlot").value)!==slot)return;
-    const user=data.users.find(u=>u.slot===slot);
+    const data=await postJSON("/api/device/manage",{action,slot:requestedSlot,uid,sensors});
+    if(Number($("userSlot").value)!==requestedSlot)return;
+    const slot=typeof data.slot==="number"?data.slot:requestedSlot;
+    const bySlot=new Map(data.users.map(u=>[u.slot,u]));
+    const slots=Array.isArray(data.slots)&&data.slots.length?data.slots:[...new Set([2,3,...bySlot.keys()])].sort((a,b)=>a-b);
+    const sel=$("userSlot");
+    sel.replaceChildren();
+    for(const n of slots){
+      const opt=document.createElement("option"),u=bySlot.get(n);
+      opt.value=String(n);
+      opt.textContent=u?`계정 ${n} (${u.uid})`:`계정 ${n}`;
+      sel.append(opt);
+    }
+    const addOpt=document.createElement("option");
+    addOpt.value="0";
+    addOpt.textContent="+ 새 계정 추가";
+    sel.append(addOpt);
+    sel.value=String(slot===0||slots.includes(slot)?slot:slots[0]);
+    const user=bySlot.get(Number(sel.value));
     $("userId").value=user?.uid||"";
     $("userId").disabled=!!user;
     $("createUser").hidden=!!user;
     $("userControls").hidden=!user;
     if(user){
-      $("userState").textContent=[user.enabled?"사용 중":"사용 중지",user.connected?"CLI 연결됨":"CLI 연결 대기",
+      $("userState").textContent=[user.enabled?"사용 중":"사용 중지",
+        user.connected?"CLI 연결됨":user.connecting?"CLI 연결 진행 중 (서버 PC Samsung 창 확인)":"CLI 연결 대기",
         user.verified?"승인 완료":"첫 연결 후 승인 필요"].join(" · ");
       $("issueUser").disabled=!user.enabled;
+      $("connectUser").disabled=!user.enabled||user.connected||user.connecting;
       $("confirmUser").disabled=!user.connected||!!user.verified;
       $("toggleUser").textContent=user.enabled?"사용 중지":"다시 활성화";
       $("toggleUser").onclick=()=>userAdmin(user.enabled?"disable":"enable");
-      if(data.code)$("issuedCode").textContent=uid+" · "+data.code+" (일회용, 10분간 유효)";
+      if(data.code)$("issuedCode").textContent=user.uid+" · "+data.code+" (일회용, 10분간 유효)";
+      if(data.inviteUrl){
+        $("inviteUrl").textContent=data.inviteUrl;
+        $("inviteRow").hidden=false;
+        $("copyInviteBtn").onclick=async()=>{
+          try{await navigator.clipboard.writeText(data.inviteUrl);}
+          catch(_){
+            const ta=document.createElement("textarea");ta.value=data.inviteUrl;
+            document.body.append(ta);ta.select();document.execCommand("copy");ta.remove();
+          }
+          $("userFeedback").textContent="초대 링크를 복사했습니다. 메신저로 전달하세요.";
+        };
+      }
+      if(user.connecting&&$("accessDialog").open){
+        clearTimeout(window._userAdminTimer);
+        window._userAdminTimer=setTimeout(()=>{if($("accessDialog").open)userAdmin("users");},4000);
+      }
       $("shareOptions").replaceChildren();
       for(const sensor of data.sensors){
         const line=document.createElement("label"),box=document.createElement("input");
@@ -6907,7 +6963,8 @@ async function userAdmin(action){
       const line=document.createElement("p");
       line.textContent=[item.at,item.uid,item.event,item.address].join(" · ");$("userLogs").append(line);
     }
-    if(action!=="users")$("userFeedback").textContent="적용했습니다.";
+    if(action!=="users")$("userFeedback").textContent=action==="create"?`계정 ${slot}에 등록했습니다.`:
+      action==="connect"?"서버 PC에서 Samsung 로그인 창이 열립니다. 본인 계정으로 인증하면 자동 승인됩니다.":"적용했습니다.";
   }catch(e){$("userFeedback").textContent=e.message}
 }
 async function signOutBrowser(){
@@ -7214,13 +7271,67 @@ async function loadServerReport(){
   }
 }
 
-async function autoLoginConnect(){
+async function restoreLanSavedView(){
+  const saved=loadDashboardView();
+  if(!saved||!inventory)return false;
+  const loc=$("location");
+  if(!saved.locationId||![...loc.options].some(o=>o.value===saved.locationId))return false;
+  if(saved.start&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(saved.start))$("start").value=saved.start;
+  if(saved.limit&&/^\d+$/.test(String(saved.limit))){
+    $("limit").value=String(Math.max(100,Math.min(5000,Number(saved.limit))));
+  }
+  const refreshedNow=new Date();
+  refreshedNow.setSeconds(0,0);
+  $("end").value=localDT(refreshedNow);
+  if($("start").value){
+    const spanMs=new Date($("end").value)-new Date($("start").value);
+    if(isNaN(spanMs)||spanMs<=0||spanMs>31*86400000)setRange(0);
+  }
+  updateTestPeriod();
+  loc.value=saved.locationId;
+  locationChanged(false);
+  if(saved.roomId){
+    const roomBtn=[...document.querySelectorAll(".room-btn")].find(b=>b.dataset.id===saved.roomId);
+    const roomObj=(inventory.rooms||[]).find(r=>r.roomId===saved.roomId&&r.locationId===saved.locationId);
+    if(roomBtn&&roomObj){
+      selectRoom(saved.roomId,roomBtn,roomObj.name,false);
+    }else if(saved.roomId==="__ALL__"){
+      const allBtn=document.querySelector('.room-btn[data-id="__ALL__"]');
+      if(allBtn)selectRoom("__ALL__",allBtn,"전체 Room",false);
+    }
+  }
+  const seq=reportUiSeq;
+  if(saved.reportJobId&&selectedRoomId===saved.roomId&&loc.value===saved.locationId){
+    const query=new URLSearchParams({id:saved.reportJobId});
+    const cached=await getJSON("/api/report/job?"+query).catch(()=>null);
+    if(seq!==reportUiSeq||selectedRoomId!==saved.roomId||loc.value!==saved.locationId)return true;
+    const report=cached?.result;
+    if(cached?.status==="done"&&cached.snapshotAvailable&&report?.selectedRoomId===selectedRoomId&&
+        report?.selectedLocationId===loc.value&&report.requestedStartDate===$("start").value&&
+        report.limitPerDevice===Number($("limit").value||DEFAULT_DEVICE_LIMIT)&&report.requestedEndDate<=$("end").value){
+      render({...report,jobId:saved.reportJobId,cameraPreparation:cached.cameraPreparation});
+      saveDashboardView();
+      if(report.requestedEndDate===$("end").value){
+        const summary="조회 완료 · 이전에 조회한 화면을 복원했습니다.";
+        msg(report.warning?`${summary} · ${report.warning}`:summary,report.warning?"warn":"info");
+        return true;
+      }
+    }
+  }
+  startReport();
+  return true;
+}
+
+async function autoLoginConnect(manual=false){
   busy(true);
   if(lanView){
     try{
       await applyInventory(await getJSON("/api/inventory/current"),"서버 목록 연결");
-      if(!autoReportTimer&&!sharedOnly)await loadServerReport();
-      if(sharedOnly)msg("공유 센서 · Room을 선택하거나 리포트 조회를 누르세요. 저장된 이력만 표시합니다.","info");
+      if(!autoReportTimer){
+        const restored=!manual&&await restoreLanSavedView();
+        if(!restored&&!sharedOnly)await loadServerReport();
+        if(!restored&&sharedOnly)msg("공유 센서 · Room을 선택하거나 리포트 조회를 누르세요. 저장된 이력만 표시합니다.","info");
+      }
     }catch(e){msg(e.message,"warn");}
     finally{busy(false);}
     return;
@@ -9966,17 +10077,30 @@ h1{font-size:23px;margin:6px 0 20px}small{font-weight:700;color:#2867da;letter-s
 input,button{font:inherit;padding:10px 12px;border-radius:8px;border:1px solid #dce3ec;width:100%;margin:5px 0 13px}
 button{cursor:pointer;background:#2464d9;color:white;font-weight:bold;border:0}
 .secondary{background:#edf2fa;color:#284973}p{color:#52657d}strong{font-size:30px;letter-spacing:4px}
+.code-row{display:flex;gap:8px;align-items:center;margin:5px 0 13px}.code-row input{margin:0;flex:1}
+.code-row .toggle{width:auto;margin:0;white-space:nowrap;padding:10px 12px}
 #notice{color:#aa4400}details{border-top:1px solid #dde4ee;padding-top:16px}summary{cursor:pointer}
 </style><main><small>PRESENCE SENSOR</small><h1>재실 센서 모니터</h1>
 <section id="guest" hidden>
 <form id="login"><label>사용자 ID<input id="uid" autocomplete="username" maxlength="32" required></label>
-<label>일회용 로그인 코드<input type="password" id="code" autocomplete="one-time-code" required maxlength="16"></label>
+<label for="code">일회용 로그인 코드</label>
+<div class="code-row"><input type="password" id="code" autocomplete="one-time-code" required maxlength="16"><button type="button" id="toggleCode" class="secondary toggle" aria-pressed="false">표시</button></div>
 <button>내 SmartThings 계정 연결</button></form>
 <p>서버 관리자에게 ID와 10분간 유효한 코드를 받으세요. Samsung 비밀번호는 여기에 입력하지 마세요.</p>
 <details><summary>관리자 본인 기기 등록</summary><p>서버 PC 기본 계정의 사용자·기기 관리에서 아래 코드를 등록하세요.</p>
 <button class="secondary" id="pair">등록 코드 받기</button><strong id="number"></strong></details>
 </section>
-<section id="waiting" hidden><p id="state"></p><button id="retry">CLI 연결 다시 시도</button>
+<section id="waiting" hidden><p id="state"></p>
+<div id="remoteOauth" hidden style="margin:12px 0;padding:14px;border-radius:12px;background:#f8fafc;border:1px solid #dce3ec">
+<p style="margin:0 0 8px;font-weight:700;color:#132a47">1단계 · 본인 PC에서 Samsung 로그인</p>
+<button id="openSamsung" type="button">Samsung 로그인 열기</button>
+<p id="oauthLinkBox" hidden style="font-size:13px;margin:0 0 10px">새 탭이 안 열리면 <a id="oauthLink" target="_blank" rel="noopener">여기를 클릭</a>하세요.</p>
+<p style="margin:10px 0 6px;font-weight:700;color:#132a47">2단계 · 완료 주소 붙여넣기</p>
+<p style="margin:0 0 8px;font-size:13px">로그인 후 <b>‘연결할 수 없습니다’</b> 화면이 뜨면, 브라우저 주소창 전체(<code>http://localhost:61973/finish?code=...</code>)를 복사해 아래에 붙여넣으세요.</p>
+<input id="callbackUrl" placeholder="http://localhost:61973/finish?code=..." autocomplete="off">
+<button id="finishSamsung" type="button">연결 완료</button>
+</div>
+<button id="retry" class="secondary">서버 PC에서 연결 시도</button>
 <button id="exit" class="secondary">이 기기 로그아웃</button></section>
 <p id="notice" role="alert"></p></main>
 <script>
@@ -9991,24 +10115,61 @@ async function check(){
  el("guest").hidden=s.owner||s.signedIn;
  el("waiting").hidden=!el("guest").hidden;
  el("exit").hidden=!s.signedIn;
+ el("remoteOauth").hidden=!s.signedIn||s.connected;
  el("retry").hidden=!s.signedIn||s.busy||s.connected;
  el("state").textContent=s.owner?"서버 PC에서 기본 SmartThings 계정에 연결하면 자동으로 열립니다.":
  s.connected?"CLI 연결 완료. 관리자가 서버 PC에서 연결된 계정을 확인하면 화면이 열립니다.":
- s.busy?"서버 PC에 열린 Samsung 로그인 창에서 본인 계정을 인증하세요. 인증이 완료되면 자동으로 확인합니다.":
- "배정된 CLI 계정의 연결이 필요합니다. 서버 PC에서 인증할 준비가 되면 다시 시도하세요.";
+ s.busy?"Samsung 인증을 기다리는 중입니다. 아래 1·2단계로 본인 PC에서 완료하거나 서버 PC에서 인증하세요.":
+ "본인 SmartThings 계정을 1회 연결하면 이후부터 자동으로 열립니다.";
 }
 async function act(action){
  el("notice").textContent="";
  try{
  if(action==="pair"){el("number").textContent=(await request("/api/device/pair")).code;return}
+ if(action==="oauth_start"){
+  el("openSamsung").disabled=true;
+  try{
+   const res=await request("/api/user",{action:"oauth_start"});
+   if(res.alreadyConnected){await check();return}
+   if(res.authUrl){
+    el("oauthLink").href=res.authUrl;el("oauthLinkBox").hidden=false;
+    window.open(res.authUrl,"_blank","noopener");
+   }
+  }finally{el("openSamsung").disabled=false}
+  await check();return;
+ }
+ if(action==="oauth_finish"){
+  const url=el("callbackUrl").value.trim();
+  if(!url){el("notice").textContent="주소창의 http://localhost:.../finish?code=... 주소를 붙여넣으세요.";return}
+  el("finishSamsung").disabled=true;
+  try{
+   await request("/api/user",{action:"oauth_finish",callbackUrl:url});
+   el("callbackUrl").value="";location.replace("/");return;
+  }finally{el("finishSamsung").disabled=false}
+ }
  await request("/api/user",{action,uid:el("uid").value,code:el("code").value});
  el("code").value="";await check();
  }catch(e){el("notice").textContent=e.message}
 }
 el("login").onsubmit=e=>{e.preventDefault();act("login")};
+el("toggleCode").onclick=()=>{const c=el("code"),show=c.type==="password";c.type=show?"text":"password";el("toggleCode").textContent=show?"숨김":"표시";el("toggleCode").setAttribute("aria-pressed",String(show))};
+el("openSamsung").onclick=()=>act("oauth_start");
+el("finishSamsung").onclick=()=>act("oauth_finish");
 el("retry").onclick=()=>act("connect");el("exit").onclick=()=>act("logout");el("pair").onclick=()=>act("pair");
+const inviteParams=new URLSearchParams(location.search);
+const inviteUid=(inviteParams.get("uid")||"").trim(),inviteCode=(inviteParams.get("code")||"").trim();
+if(inviteUid&&inviteCode){
+ el("uid").value=inviteUid;el("code").value=inviteCode;
+ history.replaceState({},"","/");
+}
 async function poll(){try{await check()}catch(e){el("notice").textContent=e.message}setTimeout(poll,4000)}
-poll();
+(async()=>{
+ if(inviteUid&&inviteCode){
+  try{const s=await request("/api/user/status");if(!s.ready&&!s.signedIn){await act("login");}}
+  catch(e){el("notice").textContent=e.message}
+ }
+ poll();
+})();
 </script></html>"""
 
 
@@ -10060,7 +10221,7 @@ class DeviceAccess:
                 name TEXT NOT NULL, approved TEXT NOT NULL)""")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS users(
-                    slot INTEGER PRIMARY KEY CHECK(slot IN (2,3)), uid TEXT NOT NULL UNIQUE,
+                    slot INTEGER PRIMARY KEY CHECK(slot >= 2), uid TEXT NOT NULL UNIQUE,
                     enabled INTEGER NOT NULL DEFAULT 1, verified INTEGER NOT NULL DEFAULT 0,
                     grants TEXT NOT NULL DEFAULT '[]', ticket TEXT, deadline REAL);
                 CREATE TABLE IF NOT EXISTS web_sessions(
@@ -10068,8 +10229,21 @@ class DeviceAccess:
                 CREATE TABLE IF NOT EXISTS access_log(
                     id INTEGER PRIMARY KEY, at TEXT, uid TEXT, event TEXT, address TEXT);
             """)
+            schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
+            if schema and "IN (2,3)" in (schema[0] or ""):
+                db.executescript("""
+                    CREATE TABLE users_new(
+                        slot INTEGER PRIMARY KEY CHECK(slot >= 2), uid TEXT NOT NULL UNIQUE,
+                        enabled INTEGER NOT NULL DEFAULT 1, verified INTEGER NOT NULL DEFAULT 0,
+                        grants TEXT NOT NULL DEFAULT '[]', ticket TEXT, deadline REAL);
+                    INSERT INTO users_new(slot,uid,enabled,verified,grants,ticket,deadline)
+                        SELECT slot,uid,enabled,verified,grants,ticket,deadline FROM users;
+                    DROP TABLE users;
+                    ALTER TABLE users_new RENAME TO users;
+                """)
         self.shared = {}
         self.connecting = set()
+        self.remote_oauth = {}
 
     @staticmethod
     def audit(db, uid, event, address=""):
@@ -10085,21 +10259,30 @@ class DeviceAccess:
         action = data.get("action")
         slot = data.get("slot")
         uid = str(data.get("uid", "")).strip()
-        if action != "users" and (type(slot) is not int or slot not in EXTRA_ACCOUNTS):
-            raise DashboardError("계정 2 또는 3을 선택하세요.")
+        if action == "create":
+            if slot not in (None, 0) and (type(slot) is not int or slot < 2):
+                raise DashboardError("추가 계정 번호는 2 이상이어야 합니다.")
+        elif action != "users" and (type(slot) is not int or slot < 2 or slot not in EXTRA_ACCOUNTS):
+            raise DashboardError("유효한 추가 계정을 선택하세요.")
         devices = (STATE.inventory or {}).get("devices", [])
         catalog = [{"id": did(d), "label": " / ".join(str(x or "-") for x in
                     (d.get("locationName"), d.get("roomName"), label(d)))} for d in devices]
         result = {"sensors": catalog}
+        connect_user = None
         with self.lock, closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
             if action != "users":
+                if action == "create" and slot in (None, 0):
+                    used = [1, *EXTRA_ACCOUNTS.keys(), *(r[0] for r in db.execute("SELECT slot FROM users"))]
+                    slot = max(used) + 1
                 user = db.execute("SELECT * FROM users WHERE slot=?", (slot,)).fetchone()
                 if action == "create":
                     if not re.fullmatch(r"[가-힣A-Za-z0-9_.-]{2,32}", uid) or user or db.execute(
                             "SELECT 1 FROM users WHERE uid=?", (uid,)).fetchone():
                         raise DashboardError("사용하지 않은 계정과 고유 ID(2~32자)를 입력하세요.")
+                    ensure_extra_account(slot, storage_name=uid)
                     db.execute("INSERT INTO users(slot,uid) VALUES(?,?)", (slot, uid))
+                    result["slot"] = slot
                 elif not user:
                     if action == "disconnect":
                         return {}
@@ -10111,7 +10294,12 @@ class DeviceAccess:
                         db.execute("UPDATE users SET ticket=?, deadline=? WHERE slot=?",
                                    (self.digest(code), time.time()+600, slot))
                         result["code"] = code
-                    elif action == "verify" and EXTRA_ACCOUNTS[slot].inventory is not None:
+                        lan_url = lan_base_url()
+                        if lan_url:
+                            result["inviteUrl"] = f"{lan_url}/?uid={quote(uid, safe='')}&code={code}"
+                    elif action == "connect" and user["enabled"]:
+                        connect_user = dict(user)
+                    elif action == "verify" and ensure_extra_account(slot).inventory is not None:
                         db.execute("UPDATE users SET verified=1 WHERE slot=?", (slot,))
                     elif action in ("disable", "enable", "disconnect"):
                         db.execute("DELETE FROM web_sessions WHERE slot=?", (slot,))
@@ -10128,14 +10316,20 @@ class DeviceAccess:
                         raise DashboardError("사용자 활성화 상태와 CLI 연결을 확인하세요.")
                 if action in ("disable", "share", "disconnect"):
                     self.shared.pop(slot, None)
-                events = {"create":"ID 등록", "ticket":"코드 발급", "verify":"CLI 승인",
+                events = {"create":"ID 등록", "ticket":"코드 발급", "connect":"CLI 연결 요청", "verify":"CLI 승인",
                           "share":"공유 변경", "disable":"사용 중지", "enable":"활성화", "disconnect":"CLI 해제"}
                 self.audit(db, uid, events[action], "서버 PC")
+        if connect_user is not None:
+            self.connect(connect_user, "서버 PC", auto_verify=True)
+        with self.lock, closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
             result["users"] = []
             for row in db.execute("SELECT slot,uid,enabled,verified,grants FROM users ORDER BY slot"):
-                state = EXTRA_ACCOUNTS[row["slot"]]
+                state = ensure_extra_account(row["slot"], storage_name=row["uid"])
                 result["users"].append(dict(dict(row), grants=json.loads(row["grants"]),
-                                            connected=state.inventory is not None))
+                                            connected=state.inventory is not None,
+                                            connecting=row["slot"] in self.connecting or state.login_lock.locked()))
+            result["slots"] = sorted(EXTRA_ACCOUNTS.keys())
             result["logs"] = [dict(r) for r in db.execute(
                 "SELECT at,uid,event,address FROM access_log ORDER BY id DESC LIMIT 60")]
         return result
@@ -10155,11 +10349,17 @@ class DeviceAccess:
                              (uid, self.digest(code), now)).fetchone()
             if row:
                 db.execute("UPDATE users SET ticket=NULL WHERE slot=?", row)
-                db.execute("INSERT INTO web_sessions VALUES(?,?,?)", (self.digest(token),row[0],now+43200))
+                db.execute("INSERT INTO web_sessions VALUES(?,?,?)", (self.digest(token),row[0],now+31536000))
             self.audit(db, uid, "로그인" if row else "로그인 실패", address)
         if not row:
             raise DashboardError("사용자 ID와 일회용 코드를 확인하세요.")
         return token
+
+    def touch_session(self, token):
+        if not re.fullmatch("[0-9a-f]{64}", token):
+            return
+        with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE web_sessions SET expires=? WHERE digest=?", (time.time() + 31536000, self.digest(token)))
 
     def principal(self, token):
         if not re.fullmatch("[0-9a-f]{64}", token):
@@ -10177,9 +10377,9 @@ class DeviceAccess:
                 db.execute("DELETE FROM web_sessions WHERE digest=?", (self.digest(token),))
                 self.audit(db, user["uid"], "로그아웃", address)
 
-    def connect(self, user, address):
+    def connect(self, user, address, *, auto_verify: bool = False):
         slot = user["slot"]
-        state = EXTRA_ACCOUNTS[slot]
+        state = ensure_extra_account(slot)
         with self.lock:
             if state.inventory is not None or slot in self.connecting or state.login_lock.locked():
                 return
@@ -10190,6 +10390,10 @@ class DeviceAccess:
             try:
                 self.log(user["uid"], "CLI 연결 시작", address)
                 state.load_inventory()
+                if auto_verify:
+                    with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+                        db.execute("UPDATE users SET verified=1 WHERE slot=?", (slot,))
+                        self.audit(db, user["uid"], "CLI 승인", address)
                 self.log(user["uid"], "CLI 연결 완료", address)
             except Exception as exc:
                 log_error(f"CLI slot {slot}", exc)
@@ -10198,6 +10402,156 @@ class DeviceAccess:
                 with self.lock:
                     self.connecting.discard(slot)
         threading.Thread(target=run, daemon=True).start()
+
+    def start_remote_oauth(self, user, address):
+        import http.client
+        slot = user["slot"]
+        uid = user["uid"]
+        state = ensure_extra_account(slot, storage_name=uid)
+        if state.inventory is not None:
+            return {"alreadyConnected": True}
+        if state.demo or not state.cli:
+            raise DashboardError("SmartThings CLI를 찾을 수 없습니다.")
+        with self.lock:
+            existing = self.remote_oauth.get(slot)
+            if existing and existing["proc"].poll() is None and existing.get("auth_url"):
+                return {"authUrl": existing["auth_url"]}
+            if any(s != slot and item["proc"].poll() is None for s, item in self.remote_oauth.items()):
+                raise DashboardError("다른 사용자의 Samsung 인증이 진행 중입니다. 잠시 후 다시 시도하세요.")
+            if existing:
+                try:
+                    existing["proc"].kill()
+                except Exception:
+                    pass
+                self.remote_oauth.pop(slot, None)
+            if self.connecting - {slot}:
+                raise DashboardError("다른 CLI 인증이 진행 중입니다. 잠시 후 다시 시도하세요.")
+            self.connecting.add(slot)
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                [state.cli, "locations", "-j", "--profile", f"presence{slot}"],
+                env=cli_environment(slot),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(BASE_DIR),
+                creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+            )
+            auth_url = ""
+            found_port = 0
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate()
+                    if proc.returncode == 0:
+                        state.load_inventory()
+                        with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+                            db.execute("UPDATE users SET verified=1 WHERE slot=?", (slot,))
+                            self.audit(db, uid, "CLI 원격 연결 및 자동 승인", address)
+                        with self.lock:
+                            self.connecting.discard(slot)
+                        return {"alreadyConnected": True}
+                    raise DashboardError((err or out or "SmartThings CLI 시작 실패").strip()[-500:])
+                for port in (61973, 61974, 61975):
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                        conn.request("GET", "/start")
+                        resp = conn.getresponse()
+                        loc = resp.getheader("Location") or ""
+                        resp.read()
+                        conn.close()
+                        if resp.status in (301, 302, 303, 307, 308) and loc.startswith("https://"):
+                            auth_url = loc
+                            found_port = port
+                            break
+                    except OSError:
+                        pass
+                if auth_url:
+                    break
+                time.sleep(0.25)
+            if not auth_url:
+                raise DashboardError("Samsung 로그인 주소를 준비하지 못했습니다. 잠시 후 다시 시도하세요.")
+            with self.lock:
+                self.remote_oauth[slot] = {
+                    "proc": proc, "port": found_port, "auth_url": auth_url,
+                    "started": time.monotonic(), "uid": uid,
+                }
+            self.log(uid, "원격 Samsung 로그인 시작", address)
+
+            def watchdog(p_ref, s_ref):
+                try:
+                    p_ref.wait(timeout=300)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p_ref.kill()
+                    except Exception:
+                        pass
+                finally:
+                    with self.lock:
+                        cur = self.remote_oauth.get(s_ref)
+                        if cur and cur["proc"] is p_ref:
+                            self.remote_oauth.pop(s_ref, None)
+                        self.connecting.discard(s_ref)
+
+            threading.Thread(target=watchdog, args=(proc, slot), daemon=True).start()
+            return {"authUrl": auth_url}
+        except Exception:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            with self.lock:
+                self.remote_oauth.pop(slot, None)
+                self.connecting.discard(slot)
+            raise
+
+    def finish_remote_oauth(self, user, callback_url: str, address: str):
+        import http.client
+        slot = user["slot"]
+        uid = user["uid"]
+        state = ensure_extra_account(slot, storage_name=uid)
+        raw = str(callback_url or "").strip()
+        parsed = urlparse(raw)
+        qs = parse_qs(parsed.query)
+        if (parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1")
+                or parsed.path != "/finish" or parsed.port not in (61973, 61974, 61975)
+                or not qs.get("code")):
+            raise DashboardError("Samsung 로그인 완료 후 주소창의 http://localhost:61973/finish?code=... 주소 전체를 복사해 붙여넣으세요.")
+        with self.lock:
+            entry = self.remote_oauth.get(slot)
+        if not entry or entry["proc"].poll() is not None:
+            raise DashboardError("진행 중인 Samsung 인증이 만료되었습니다. [Samsung 로그인 열기]를 다시 눌러주세요.")
+        if parsed.port != entry["port"]:
+            raise DashboardError(f"인증 포트가 일치하지 않습니다({entry['port']}). [Samsung 로그인 열기]로 새로 로그인해 주세요.")
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", entry["port"], timeout=15)
+            conn.request("GET", f"{parsed.path}?{parsed.query}")
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+        except OSError as exc:
+            raise DashboardError("인증 코드 전달에 실패했습니다. [Samsung 로그인 열기]를 다시 눌러주세요.") from exc
+        try:
+            entry["proc"].wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            try:
+                entry["proc"].kill()
+            except Exception:
+                pass
+            raise DashboardError("SmartThings CLI 인증 완료 확인 시간이 초과되었습니다.")
+        finally:
+            with self.lock:
+                self.remote_oauth.pop(slot, None)
+                self.connecting.discard(slot)
+        state.load_inventory()
+        with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE users SET verified=1 WHERE slot=?", (slot,))
+            self.audit(db, uid, "CLI 원격 연결 및 자동 승인", address)
+        return {"ok": True, "ready": True}
 
     def shared_view(self, user):
         inventory = STATE.inventory
@@ -10358,22 +10712,29 @@ class Handler(BaseHTTPRequestHandler):
         address = self.headers.get("X-Presence-Client", "")
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 1024:
+            if not 0 < size <= 4096:
                 raise ValueError()
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError()
             name, user, state = self.lan_identity(devices)
-            if data.get("action") == "login" and not state:
+            action = data.get("action")
+            if action == "login" and not state:
                 self.new_user = devices.login(data, address)
                 user = devices.principal(self.new_user)
                 if user:
-                    devices.connect(user, address)
-            elif data.get("action") == "logout" and user:
+                    slot_state = ensure_extra_account(user["slot"], storage_name=user["uid"])
+                    if slot_state.demo or slot_state.resume_cli.is_file():
+                        devices.connect(user, address)
+            elif action == "logout" and user:
                 devices.sign_out(self.user_token(), address)
                 self.new_user = ""
-            elif data.get("action") == "connect" and user:
+            elif action == "connect" and user:
                 devices.connect(user, address)
+            elif action == "oauth_start" and user:
+                return self.send_json(devices.start_remote_oauth(user, address))
+            elif action == "oauth_finish" and user:
+                return self.send_json(devices.finish_remote_oauth(user, data.get("callbackUrl", ""), address))
             else:
                 return self.send_json({"error": "계정 변경은 서버 PC에서만 가능합니다."}, 403)
             return self.send_json({"ok": True})
@@ -10429,7 +10790,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def end_headers(self):
         if hasattr(self, "new_user"):
-            age = 43200 if self.new_user else 0
+            age = 31536000 if self.new_user else 0
             self.send_header("Set-Cookie", f"ps_user={self.new_user}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}")
         if getattr(self, "new_device", None):
             self.send_header("Set-Cookie", f"ps_device={self.new_device}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")
@@ -10440,10 +10801,13 @@ class Handler(BaseHTTPRequestHandler):
     def account_route(self, parsed):
         if not parsed.path.startswith("/accounts/"):
             return STATE, parsed
-        match = re.fullmatch(r"/accounts/([23])(/.*)", parsed.path)
+        match = re.fullmatch(r"/accounts/([1-9][0-9]*)(/.*)", parsed.path)
         if not match or self.headers.get("X-Presence-LAN") == "1" or self.client_address[0] != "127.0.0.1":
             return None, parsed
-        return EXTRA_ACCOUNTS.get(int(match[1])), parsed._replace(path=match[2])
+        number = int(match[1])
+        if number < 2:
+            return None, parsed
+        return EXTRA_ACCOUNTS.get(number), parsed._replace(path=match[2])
 
     def do_GET(self):
         if self.client_address[0] != "127.0.0.1":
@@ -10451,7 +10815,7 @@ class Handler(BaseHTTPRequestHandler):
         p = urlparse(self.path)
         q = parse_qs(p.query)
         lan = self.headers.get("X-Presence-LAN") == "1"
-        redirect = bool(re.fullmatch(r"/accounts/[23]", p.path))
+        redirect = bool(re.fullmatch(r"/accounts/[1-9][0-9]*", p.path))
         if redirect:
             p = p._replace(path=p.path + "/")
             target = p.path + ("?" + p.query if p.query else "")
@@ -10491,7 +10855,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not ready:
                     if p.path == "/":
                         devices.log(name or "미인증", "로그인 화면", address)
-                        return self.send_bytes(200, LOGIN_PAGE.encode(), "text/html; charset=utf-8")
+                        page = LOGIN_PAGE
+                        server_ip = lan_server_ip()
+                        if address and (address == server_ip or address == "127.0.0.1"):
+                            banner = (
+                                '<div style="margin:0 0 16px;padding:12px 14px;border-radius:10px;'
+                                'background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;font-weight:700">'
+                                '관리자 PC는 <a href="http://127.0.0.1:8765/" style="color:#1d4ed8">'
+                                'http://127.0.0.1:8765/</a>로 접속하세요.</div>'
+                            )
+                            page = page.replace("<h1>재실 센서 모니터</h1>", "<h1>재실 센서 모니터</h1>" + banner, 1)
+                        return self.send_bytes(200, page.encode(), "text/html; charset=utf-8")
                     return self.send_json({"error": "인증 또는 CLI 연결이 필요합니다."}, 401)
                 shared = p.path.startswith("/shared/")
                 if shared:
@@ -10514,6 +10888,10 @@ class Handler(BaseHTTPRequestHandler):
                 if p.path == "/api/status":
                     if user is None:
                         self.new_device = self.device_token()
+                    else:
+                        token = self.user_token()
+                        devices.touch_session(token)
+                        self.new_user = token
                     return self.send_json({"lan": True, "appVersion": APP_VERSION,
                                            "deviceRole": "user" if user else "owner",
                                            "hasShared": bool(user and json.loads(user["grants"])),
@@ -10549,9 +10927,12 @@ class Handler(BaseHTTPRequestHandler):
                 # The reverse proxy overwrites the LAN header on every request.
                 page = PAGE.replace("__APP_TITLE__", html.escape(APP_TITLE)).replace("__APP_VERSION__", APP_VERSION)
                 if lan:
+                    hide_selectors = (
+                        "#timelineLive" if (user and not shared)
+                        else "#extraSaveBtn,#cameraConfigSaveBtn,#cameraUnlinkBtn,#timelineLive,[data-idle-review]"
+                    )
                     page = page.replace("/*LAN_VIEW*/false", "true").replace(
-                        "</head>", "<style>.lan-view :is(#extraSaveBtn,#cameraConfigSaveBtn,"
-                        "#cameraUnlinkBtn,#timelineLive,[data-idle-review]){display:none!important}"
+                        "</head>", f"<style>.lan-view :is({hide_selectors}){{display:none!important}}"
                         "</style></head>")
                     if user:
                         page = page.replace("/*LAN_USER*/false", "true")
@@ -10567,7 +10948,7 @@ class Handler(BaseHTTPRequestHandler):
                         for key in ("smartthings_sensor_dashboard_", "stTimelineDelayThresholdSeconds"):
                             page = page.replace(key, f"account{state.account}_{key}")
                     links = []
-                    for number, slot in ((1, STATE), *EXTRA_ACCOUNTS.items()):
+                    for number, slot in ((1, STATE), *sorted(EXTRA_ACCOUNTS.items())):
                         url = "/" if number == 1 else f"/accounts/{number}/"
                         label = "기본 계정 1" if number == 1 else f"계정 {number}"
                         css = "pill good" if slot is state else "pill"
@@ -10587,7 +10968,7 @@ class Handler(BaseHTTPRequestHandler):
                         {"account": n, "archiveStatus": slot.archive_status, "inventoryLoaded": slot.inventory is not None,
                          "rawCsvPendingSyncDates": sorted(str(d) for d in slot.raw_archive_pending_sync_dates.copy()),
                          "registered": slot.resume_cli.is_file() or slot.inventory is not None}
-                        for n, slot in ((1, STATE), *EXTRA_ACCOUNTS.items()) if slot is not state
+                        for n, slot in ((1, STATE), *sorted(EXTRA_ACCOUNTS.items())) if slot is not state
                     ]
                 return self.send_json(result)
 
@@ -10845,10 +11226,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-Presence-LAN") == "1":
             if self.path == "/api/user":
                 return self.user_action()
-            return self.send_json({"error": "저장은 서버 PC에서만 가능합니다."}, 403)
-        state, p = self.account_route(urlparse(self.path))
-        if state is None:
-            return self.send_json({"error": "Not Found"}, 404)
+            if self.path in ("/api/camera-config", "/api/idle-event-review", "/api/report-extra"):
+                devices = getattr(self.server, "device_access", None)
+                if devices is None:
+                    return self.send_json({"error": "접근 관리 준비 중입니다."}, 503)
+                _, user, state = self.lan_identity(devices)
+                if user is None or not user["verified"] or state is None or state is STATE or state.inventory is None:
+                    return self.send_json({"error": "저장은 서버 PC 또는 인증된 본인 계정에서만 가능합니다."}, 403)
+                p = urlparse(self.path)
+            else:
+                return self.send_json({"error": "저장은 서버 PC에서만 가능합니다."}, 403)
+        else:
+            state, p = self.account_route(urlparse(self.path))
+            if state is None:
+                return self.send_json({"error": "Not Found"}, 404)
         try:
             if p.path == "/api/device/manage":
                 if (state is not STATE or not self.can_manage_devices()
@@ -10950,6 +11341,70 @@ def free_port(host: str, start: int) -> int:
 
 STATE = State(False)
 EXTRA_ACCOUNTS: dict[int, State] = {}
+EXTRA_ACCOUNTS_LOCK = threading.Lock()
+
+
+def lan_server_ip() -> str:
+    cfg = BASE_DIR / ".lan" / "config.json"
+    if not cfg.is_file():
+        return ""
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8-sig"))
+        return str(data.get("serverIp") or "").strip()
+    except Exception:
+        return ""
+
+
+def lan_base_url() -> str:
+    cfg = BASE_DIR / ".lan" / "config.json"
+    if not cfg.is_file():
+        return ""
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8-sig"))
+        ip = str(data.get("serverIp") or "").strip()
+        port = int(data.get("webPort") or 0)
+        if ip and 1024 <= port <= 65535:
+            return f"http://{ip}:{port}"
+    except Exception:
+        pass
+    return ""
+
+
+def ensure_extra_account(
+    number: int, *, start_scheduler: bool = True, delay: float = 0, storage_name: str = ""
+) -> State:
+    if type(number) is not int or number < 2:
+        raise ValueError("Invalid additional account slot")
+    with EXTRA_ACCOUNTS_LOCK:
+        slot = EXTRA_ACCOUNTS.get(number)
+        if slot is None:
+            slot = State(demo=STATE.demo, account=number, storage_name=storage_name)
+            EXTRA_ACCOUNTS[number] = slot
+            if start_scheduler and not STATE.demo:
+                slot.start_raw_archive_scheduler(delay=delay)
+        elif storage_name and slot.storage_name != storage_name:
+            slot.set_storage_name(storage_name)
+        return slot
+
+
+def discover_extra_accounts(device_access: DeviceAccess | None = None) -> dict[int, str]:
+    slots: dict[int, str] = {2: "", 3: ""}
+    accounts_dir = BASE_DIR / "accounts"
+    if accounts_dir.is_dir():
+        for entry in accounts_dir.iterdir():
+            if entry.is_dir() and entry.name.isdecimal():
+                num = int(entry.name)
+                if num >= 2:
+                    slots.setdefault(num, "")
+    if device_access is not None:
+        try:
+            with closing(sqlite3.connect(device_access.path)) as db:
+                for num, uid in db.execute("SELECT slot, uid FROM users WHERE slot >= 2"):
+                    if isinstance(num, int) and num >= 2:
+                        slots[num] = str(uid or "")
+        except sqlite3.Error as exc:
+            log_error("discover extra accounts", exc)
+    return dict(sorted(slots.items()))
 
 
 def main():
@@ -10987,10 +11442,8 @@ def main():
         srv.device_access = DeviceAccess(BASE_DIR / "lan_devices.sqlite3")
     STATE.start_raw_archive_scheduler()
     if not a.demo and a.host in ("127.0.0.1", "localhost"):
-        for number in (2, 3):
-            slot = State(account=number)
-            EXTRA_ACCOUNTS[number] = slot
-            slot.start_raw_archive_scheduler(delay=(number - 1) * 10)
+        for index, (number, uid) in enumerate(discover_extra_accounts(getattr(srv, "device_access", None)).items(), start=1):
+            ensure_extra_account(number, start_scheduler=True, delay=index * 10, storage_name=uid)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
